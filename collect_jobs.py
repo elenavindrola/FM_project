@@ -4,12 +4,12 @@ import pandas as pd
 from pathlib import Path
 
 DATA_DIR = Path(__file__).parent / "data"
-OUT_PATH = Path(__file__).parent / "jobs.json"
+OUT_PATH = Path(__file__).parent / "jobs_small.json"
 
-# Take the first NJOBS collections of the first date, we'll assign a slack of (0-10)
-NJOBS = 100
+# Take the first NJOBS collections of the first date
+NJOBS = 10
 SEED = 42
-MIN_SLACK, MAX_SLACK = 0, 10
+MIN_SLACK, MAX_SLACK = 0, 12
 IGNORE_JOBS = ["1925"]
 H = 24  # Planning horizon in hours
 CLAMP_LATEST_START = True  # Cap each latest start so the job finishes inside the horizon

@@ -1,150 +1,265 @@
-import signal
 import sys
-import time
+import collect_jobs
 from fractions import Fraction
-from functools import reduce
 from pathlib import Path
+import time
+import signal
 
 sys.path.insert(0, str(Path(__file__).parent / "solvers" / "optimathsat-1.7.4-linux-64-bit" / "python"))
-import optimathsat as msat  
+from optimathsat import *
 
-# msat_solve runs in C, so let Ctrl-C kill the process
-signal.signal(signal.SIGINT, signal.SIG_DFL)  
 
- 
-H = 24 # Planning horizon (all jobs must finish within H)
-WIDTH = 0.2
-SLOPES = [1.7651, 1.3582, 0.9824, 0.6221, 0.2722]  # m_k from formulation.tex
-OBJECTIVES = {"peak power": (1, 0), "total energy": (0, 1)}
+H = 24 # Planning horizon / Deadline (all jobs must finish within it)
+SEGMENT_WIDTH = 0.2
+SEGMENT_SLOPES = [1.7651, 1.3582, 0.9824, 0.6221, 0.2722]
+OBJECTIVE_WEIGHTS = {"peak power": (1, 0, 0), "balanced": (0.5, 0.5, 0)}
+POWER_CAP = 0.8
 
-# Instances: power cap "a" and jobs with earliest start A, latest start L, per-hour CPU fractions U.
-# Used claude to generate this.
-SAT_INSTANCE = {"a": 0.8, "jobs": {
-    "j0": {"A": 0, "L": 3, "U": [0.30, 0.30, 0.20]},
-    "j1": {"A": 1, "L": 5, "U": [0.50, 0.40]},
-    "j2": {"A": 4, "L": 7, "U": [0.25, 0.25]},
-    "j3": {"A": 5, "L": 13, "U": [0.40, 0.40, 0.40]},
-    "j4": {"A": 8, "L": 11, "U": [0.20, 0.30]},
-    "j5": {"A": 10, "L": 15, "U": [0.35]},
-    "j6": {"A": 12, "L": 15, "U": [0.30, 0.20, 0.10]},
-    "j7": {"A": 14, "L": 18, "U": [0.45, 0.25]},
-    "j8": {"A": 16, "L": 19, "U": [0.20, 0.20]},
-    "j9": {"A": 18, "L": 22, "U": [0.30, 0.30]},
-}}
+# msat_solve runs in C, so let we need to add this to let Ctrl-C kill the process
+signal.signal(signal.SIGINT, signal.SIG_DFL)
 
-# All 10 jobs are forced into hour 0, so it's guaranteed unsatisfiable
-UNSAT_INSTANCE = {"a": 0.8, "jobs": {f"j{i}": {"A": 0, "L": 0, "U": [0.10, 0.10]} for i in range(10)}}
-
+# ---- Helper functions from msat -----
 def make_number(env, v):
-    return msat.msat_make_number(env, str(Fraction(v).limit_denominator(10**9)))
+    return msat_make_number(env, str(Fraction(v).limit_denominator(10**9)))
 
 def add(env, terms):
-    return reduce(lambda a, b: msat.msat_make_plus(env, a, b), terms, make_number(env, 0))
+    total = make_number(env, 0)
+    for term in terms:
+        total = msat_make_plus(env, total, term)
+    return total
 
 def multiply(env, c, term):
-    return msat.msat_make_times(env, make_number(env, c), term)
+    constant_term = make_number(env, c)
+    return msat_make_times(env, constant_term, term)
 
 def value_if(env, v, cond):
-    """
-    The term v if cond holds, else 0.
-    """
-    return msat.msat_make_term_ite(env, cond, make_number(env, v), make_number(env, 0))
+    value_term = make_number(env, v)
+    zero = make_number(env, 0)
+    return msat_make_term_ite(env, cond, value_term, zero)
+
+def get_value(env, term):
+    # The model gives the value as a fraction string like "3/10", so convert it to a float
+    model_value = msat_get_model_value(env, term)
+    text = msat_term_repr(model_value)
+    return float(Fraction(text))
+
 
 def get_start_hours(instance, job):
-    """
-    Feasible start hours S_j, dropping those that would run past the horizon.
-    """
     d = instance["jobs"][job]
-    return range(d["A"], min(d["L"], H - len(d["U"])) + 1)
-
+    return range(d["A"], d["L"]+1)
+    
+def make_var(env, name, vtp):
+    """
+    Taken from: https://github.com/PatrickTrentin88/omt_python_examples/blob/master/include/wrapper.py
+    """
+    assert not MSAT_ERROR_ENV(env)
+    assert not MSAT_ERROR_TYPE(vtp)
+    decl = msat_declare_function(env, name, vtp)
+    assert not MSAT_ERROR_DECL(decl)
+    term = msat_make_constant(env, decl)
+    assert not MSAT_ERROR_TERM(term)
+    return term
 
 def declare_variables(env, instance):
     """
-    Declare x_js (Bool), u_t, P_t and p_max (Real); returns (x, u, p, p_max).
+    x_j = job start hours.
+    u_t = utilization at time t
+    p_t = 
     """
-    var = lambda name, sort: msat.msat_make_constant(env, msat.msat_declare_function(env, name, sort))
-    real = msat.msat_get_rational_type(env)
-    x = {(j, s): var(f"x_{j}_{s}", msat.msat_get_bool_type(env))
-         for j in instance["jobs"] for s in get_start_hours(instance, j)}
-    return (x, [var(f"u_{t}", real) for t in range(H)], [var(f"P_{t}", real) for t in range(H)],
-            var("p_max", real))
+    bool_type = msat_get_bool_type(env)
+    real_type = msat_get_rational_type(env)
 
+    x = dict()
+    for job in instance["jobs"]:
+        for start in get_start_hours(instance, job):
+            x[job, start] = make_var(env, f"x_{job}_{start}", bool_type)
+
+    u = [make_var(env, f"u_{t}", real_type) for t in range(H)]
+    p = [make_var(env, f"P_{t}", real_type) for t in range(H)] 
+    p_max = make_var(env, "p_max", real_type) 
+    return x, u, p, p_max
 
 def encode_constraint_start(env, instance, x):
     """
     (12): every job starts exactly once.
     """
     for j in instance["jobs"]:
-        count = add(env, [value_if(env, 1, x[j, s]) for s in get_start_hours(instance, j)])
-        msat.msat_assert_formula(env, msat.msat_make_equal(env, count, make_number(env, 1)))
+        started = list()
+        for s in get_start_hours(instance, j):
+            started.append(value_if(env, 1, x[j,s]))
+        nstarts = add(env, started)
+        start_once = msat_make_equal(env, nstarts, make_number(env, 1))
+        msat_assert_formula(env, start_once)
 
-def encode_constraint_utilization(env, instance, x, u):
+def encode_constraint_utilization(env ,instance, x, u):
     """
-    (13)-(14): u_t is the sum of the running jobs' CPU fractions and is at most 1.
+    (13): u_t is the sum of all CPU utilizations of all jobs at time t
+    (14): u_t is at most 1 (Utilization <= 100%)
     """
-    for t in range(H):
-        running = [value_if(env, d["U"][t - s], x[j, s])
-                   for j, d in instance["jobs"].items() for s in get_start_hours(instance, j) if s <= t < s + len(d["U"])]
-        msat.msat_assert_formula(env, msat.msat_make_equal(env, u[t], add(env, running)))
-        msat.msat_assert_formula(env, msat.msat_make_leq(env, u[t], make_number(env, 1)))
+    cpu_by_hour = [[] for h in range(H)]
 
-def make_power_curve(env, u_t):
-    """
-    P_t as the 5 linear segments (eq. 7-10), written as an if-then-else chain over u_t.
-    """
-    base = [sum(m * WIDTH for m in SLOPES[:k]) for k in range(5)]  
-    segment = [msat.msat_make_plus(env, multiply(env, SLOPES[k], u_t), make_number(env, base[k] - SLOPES[k] * k * WIDTH))
-               for k in range(5)]
-    curve = segment[4]
-    for k in reversed(range(4)):
-        below = msat.msat_make_leq(env, u_t, make_number(env, (k + 1) * WIDTH))
-        curve = msat.msat_make_term_ite(env, below, segment[k], curve)
-    return curve
+    # We'll iterate through every job and every possible start it could have, summing them
+    for job, job_data in instance["jobs"].items():
+        cpu_per_hour = job_data["U"]
+        # For this start, go through all its possible utilization
+        for start in get_start_hours(instance, job):
+            for step, cpu in enumerate(cpu_per_hour):
+                hour = start + step
+                cpu_if_started = value_if(env, cpu, x[job, start])
+                cpu_by_hour[hour].append(cpu_if_started)
 
-def encode_constraint_power(env, instance, u, p, p_max):
-    """
-    (10), (11), (15): P_t follows the curve, P_t <= p_max, and P_t <= a.
-    """
-    msat.msat_assert_formula(env, msat.msat_make_leq(env, make_number(env, 0), p_max))
-    for u_t, p_t in zip(u, p):
-        msat.msat_assert_formula(env, msat.msat_make_equal(env, p_t, make_power_curve(env, u_t)))
-        msat.msat_assert_formula(env, msat.msat_make_leq(env, p_t, p_max))
-        msat.msat_assert_formula(env, msat.msat_make_leq(env, p_t, make_number(env, instance["a"])))
+    for hour in range(H):
+        total_cpu = add(env, cpu_by_hour[hour])
+        total_util = msat_make_equal(env, u[hour], total_cpu)
+        msat_assert_formula(env, total_util)
+        at_most_one = msat_make_leq(env, u[hour], make_number(env, 1))
+        msat_assert_formula(env, at_most_one)
 
-def solve(instance, w_p, w_e):
+def make_segment_lines(env, utilization_t):
     """
-    Minimize w_p * p_max + w_e * sum(P_t) subject to (12)-(15); returns a result dict with timings.
+    One line per segment of the power curve. Segment k starts at height_at_start when utilization is
+    k * WIDTH and rises with SLOPES[k], so its line is slope * u + (height_at_start - slope * k * WIDTH).
     """
-    env = msat.msat_create_opt_env({"model_generation": "true"})
+    lines = []
+    height_at_start = 0 
+
+    # Build the line for each segment, left to right
+    for k, slope in enumerate(SEGMENT_SLOPES):
+        # height = slope * (k*WIDTH) + intercept
+        intercept = make_number(env, height_at_start - slope * k * SEGMENT_WIDTH)
+        slope_term = multiply(env, slope, utilization_t) # mx term
+        lines.append(add(env, [slope_term, intercept])) # mx+b
+
+        # Next segment start at the next width
+        height_at_start += slope * SEGMENT_WIDTH
+    return lines
+
+
+def encode_power_ite(env, utilization, power):
+    """
+    Power in each hour equals the if-then-else chain over that hour's utilization.
+    """
+    num_segments = len(SEGMENT_SLOPES)
+    for hour in range(H):
+        u_t  = utilization[hour]
+        p_t = power[hour]
+
+        lines = make_segment_lines(env, u_t)
+        curve = lines[num_segments - 1]
+        k = num_segments - 2
+        while k >= 0:
+            end_util = make_number(env, (k+1)*SEGMENT_WIDTH)
+            util_below_end = msat_make_leq(env, u_t, end_util)
+            # Recursive: if u_t <= end_util of lines[k], then lines[k], else curve
+            # at top level: if u_t <= 0.2, then lines[0], else (if u_t <= 0.4, then ...)
+            curve = msat_make_term_ite(env, util_below_end, lines[k], curve)                                           
+            k -= 1
+
+        power_val = msat_make_equal(env, p_t, curve)
+        msat_assert_formula(env, power_val)
+
+
+def encode_power_piecewise(env, utilization, power):
+    for hour in range(H):
+        u_t = utilization[hour]
+        p_t = power[hour]
+        lines = make_segment_lines(env, u_t)
+        
+        for k in range(len(SEGMENT_SLOPES)):
+            # Condition: WIDTH*k <= u_t <= WIDTH*(k+1)
+            segment_start = make_number(env, k*SEGMENT_WIDTH)
+            segment_end = make_number(env, (k+1)*SEGMENT_WIDTH)
+            above_start = msat_make_leq(env, segment_start, u_t)
+            below_end = msat_make_leq(env, u_t, segment_end)
+            in_segment = msat_make_and(env, above_start, below_end)
+
+            # Implication: u_t in segment -> p_t in p_k(u_t)
+            # We write as not p or q
+            not_in_segment = msat_make_not(env, in_segment)
+            power_on_line = msat_make_equal(env, p_t, lines[k])
+            segment_imply_line = msat_make_or(env, not_in_segment, power_on_line)
+            msat_assert_formula(env, segment_imply_line)
+
+POWER_ENCODINGS = {
+    "ite": encode_power_ite,
+    "piecewise": encode_power_piecewise
+}
+
+
+def encode_constraint_power(env, u, p, p_max, power_encoding):
+    power_cap = make_number(env, POWER_CAP)
+
+    # Peak power cannot be negative
+    peak_power_non_negative = msat_make_leq(env, make_number(env, 0), p_max)
+    msat_assert_formula(env, peak_power_non_negative)
+
+    # Each P_t must be both below peak power and below power cap
+    for power_t in p:
+        below_peak = msat_make_leq(env, power_t, p_max)
+        msat_assert_formula(env, below_peak)
+
+        below_cap = msat_make_leq(env, power_t, power_cap)
+        msat_assert_formula(env, below_cap)
+
+    encode_power = POWER_ENCODINGS[power_encoding]
+    encode_power(env, u, p)
+
+def solve(instance, w_p, w_e, w_t, power_encoding):
+    # Model generation true so we can get the actual job schedule output
+    cfg = msat_create_config()
+    msat_set_option(cfg, "model_generation", "true")
+    env = msat_create_opt_env(cfg)
     try:
         # Encode the constraints and variables
         t0 = time.perf_counter()
-        x, u, p, p_max = declare_variables(env, instance)
-        encode_constraint_start(env, instance, x)
-        encode_constraint_utilization(env, instance, x, u)
-        encode_constraint_power(env, instance, u, p, p_max)
-        objective = msat.msat_make_minimize(env, add(env, [multiply(env, w_p, p_max), multiply(env, w_e, add(env, p))]))
-        msat.msat_assert_objective(env, objective)
+        start_vars, u, p, p_max = declare_variables(env, instance)
+        encode_constraint_start(env, instance, start_vars)
+        encode_constraint_utilization(env, instance, start_vars, u)
+        encode_constraint_power(env, u, p, p_max, power_encoding)
+
+        # Objective optimization
+        peak_term = multiply(env, w_p, p_max)
+        total_power = add(env, p)
+        energy_term = multiply(env, w_e, total_power)
+
+        # Tiebreaker: sum the total start hours weighted by w_t, so as we minimize we prefer the smaller sum => earlier start
+        start_hours = list()
+        for (job, start), x in start_vars.items():
+            start_hours.append(value_if(env, start, x))
+        total_start_hours = add(env, start_hours)
+        tie_break_term = multiply(env, w_t, total_start_hours)
+
+        weighted_sum = add(env, [peak_term, energy_term, tie_break_term])
+        objective = msat_make_minimize(env, weighted_sum)
+        msat_assert_objective(env, objective)
         encode_time = time.perf_counter() - t0
 
         # Solve
         t0 = time.perf_counter()
-        status = msat.msat_solve(env)
+        status = msat_solve(env)
         solve_time = time.perf_counter() - t0
-        result = {"sat": status == msat.MSAT_SAT, "encode_time": encode_time, "solve_time": solve_time}
-
-        # If satisfiable, load the optimal model and read the start hours, utilization and power from it.
+        result = {"sat": status == MSAT_SAT, "encode_time": encode_time, "solve_time": solve_time}     
         if result["sat"]:
-            msat.msat_load_objective_model(env, objective)
-            value = lambda term: float(Fraction(msat.msat_term_repr(msat.msat_get_model_value(env, term))))
-            result["starts"] = {j: s for (j, s), term in x.items()
-                                if msat.msat_term_is_true(env, msat.msat_get_model_value(env, term))}
-            result["u"] = [value(v) for v in u]
-            result["p"] = [value(v) for v in p]
-        return result
-    finally:
-        msat.msat_destroy_env(env)
+            msat_load_objective_model(env, objective)
 
+            # Dictionary of start hour of each job, corresponding to the ones whose start variable is true
+            # First constraint guarantee only one is true per job
+            starts = {} 
+            for (job, start), x in start_vars.items():
+                x_val = msat_get_model_value(env, x)
+                if msat_term_is_true(env, x_val):
+                    starts[job] = start
+            result["starts"] = starts
+
+            result["u"] = []
+            result["p"] = []
+            for hour in range(H):
+                result["u"].append(get_value(env, u[hour]))
+                result["p"].append(get_value(env, p[hour]))
+        return result  
+    finally:
+        msat_destroy_config(cfg)
+        msat_destroy_env(env)
 
 def print_schedule_report(instance, result):
     """
@@ -159,11 +274,20 @@ def print_schedule_report(instance, result):
         print(f"  {t:2d}  {u:.3f}  {p:.3f}")
 
 
-runs = [(SAT_INSTANCE, o) for o in OBJECTIVES] + [(UNSAT_INSTANCE, "peak power")]
-for instance, objective in runs:
-    result = solve(instance, *OBJECTIVES[objective])
-    print(f"=== Minimize {objective}: {'SAT' if result['sat'] else 'UNSAT'} ===")
-    if result["sat"]:
-        print_schedule_report(instance, result)
-        print(f"peak={max(result['p']):.4f}  energy={sum(result['p']):.4f}")
-    print(f"encode={result['encode_time']:.3f}s  solve={result['solve_time']:.3f}s\n")
+instance = collect_jobs.load_instance('jobs_small.json')
+for objective in OBJECTIVE_WEIGHTS:
+    for power_encoding in POWER_ENCODINGS:
+        w_p, w_e, w_t = OBJECTIVE_WEIGHTS[objective]
+        result = solve(instance, w_p, w_e, w_t, power_encoding)
+            # The heading says SAT or UNSAT depending on the result
+        status_text = "SAT" if result["sat"] else "UNSAT"
+        print(f"=== Minimize {objective}. Encoding {power_encoding}: {status_text} ===")
+
+        # Only a satisfiable run has a schedule to report
+        if result["sat"]:
+            # print_schedule_report(instance, result)
+            print(f"peak={max(result['p']):.4f}  energy={sum(result['p']):.4f}")
+
+        # Timings are available whether or not the run was satisfiable
+        print(f"encode={result['encode_time']:.3f}s  solve={result['solve_time']:.3f}s\n")
+

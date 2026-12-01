@@ -119,6 +119,7 @@ def make_segment_lines(env, utilization_t):
     """
     One line per segment of the power curve. Segment k starts at height_at_start when utilization is
     k * WIDTH and rises with SLOPES[k], so its line is slope * u + (height_at_start - slope * k * WIDTH).
+    We return the list of 5 linear functions
     """
     lines = []
     height_at_start = 0 
@@ -180,11 +181,32 @@ def encode_power_piecewise(env, utilization, power):
             segment_imply_line = msat_make_or(env, not_in_segment, power_on_line)
             msat_assert_formula(env, segment_imply_line)
 
+def encode_power_segment_boolean(env, utilization, power):
+    raise NotImplementedError
+
+def encode_power_min_linear_functions(env, utilization, power):
+    # Concave curve: take the minimum result of all the linear functions
+    for hour in range(H):
+        u_t = utilization[hour]
+        p_t = power[hour]
+        lines = make_segment_lines(env, u_t)
+
+        for line in lines:
+            power_below_line = msat_make_leq(env, p_t, line)
+            msat_assert_formula(env, power_below_line)
+
+        power_on_some_line = msat_make_false(env)
+        for line in lines:
+            power_on_line = msat_make_equal(env, p_t, line)
+            power_on_some_line = msat_make_or(env, power_on_line, power_on_some_line)
+        msat_assert_formula(env, power_on_some_line)
+
 POWER_ENCODINGS = {
     "ite": encode_power_ite,
-    "piecewise": encode_power_piecewise
-}
+    "piecewise": encode_power_piecewise,
+    "min_linear": encode_power_min_linear_functions
 
+}
 
 def encode_constraint_power(env, u, p, p_max, power_encoding):
     power_cap = make_number(env, POWER_CAP)

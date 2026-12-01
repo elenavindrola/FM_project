@@ -1,4 +1,4 @@
 solvers/
 .venv
 venv/
-__pycache___
+__pycache__

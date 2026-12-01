@@ -13,14 +13,17 @@ Notation (equation numbers refer to the spec):
     sigma[k][t] portion of u[t] in segment k, in [0, 0.2]         (7)  (SEGMENT_BOOLEANS)
     delta[k][t] 1 if segment k is full in hour t                  (8)-(9) (SEGMENT_BOOLEANS)
     P[t]        dynamic power in hour t                           (10)
-    p_max       peak power                                        (11)
+    p_max       peak power                                        (11)  (PeakMetric.POWER)
+    u_max       peak utilization, u_t <= u_max                          (PeakMetric.UTILIZATION)
 """
-import math
+import time
 from dataclasses import dataclass
 from enum import Enum
 from fractions import Fraction
 
 import z3
+
+import collect_jobs
 
 K = 5  # number of power-curve segments
 SEG_WIDTH = 1 / K  # 0.2
@@ -52,11 +55,62 @@ def _Q(fr):
     return z3.Q(fr.numerator, fr.denominator)
 
 
+def pwl_power(u):
+    """The piecewise-linear power curve the model uses (same value as all three encodings)."""
+    u = min(max(float(u), 0.0), 1.0)
+    k = min(K, int(u / SEG_WIDTH) + 1)
+    return float(b[k]) + (u - SEG_WIDTH * (k - 1)) * m[k]
+
+
+def pwl_power_exact(u):
+    """pwl_power in exact rationals, for a Fraction u in [0, 1]."""
+    u = min(max(Fraction(u), Fraction(0)), Fraction(1))
+    k = min(K, int(u / _W) + 1)
+    return b[k] + (u - _W * (k - 1)) * _m[k]
+
+
+def u_star(a, curve="exact", tol=1e-12):
+    """Offline inverse of the power curve: the u* in [0, 1] with P(u*) = a.
+
+    curve="exact"     inverts 2u - u^1.9 (as in the spec).
+    curve="piecewise" inverts the piecewise-linear curve the model's P_t uses, so that
+                      u_t <= u* is exactly equivalent to the POWER cap P_t <= a.
+    The PWL curve lies just below the exact one, so the exact u* is slightly smaller
+    (stricter), e.g. a=0.8: 0.5743 (exact) vs 0.5785 (piecewise).
+
+    Both curves are increasing on [0, 1], so P_t <= a  <=>  u_t <= u*. Returns None if
+    a >= P(1) = 1 (the cap can never bind). The exact-curve result is rounded down to
+    9 decimals so the rational bound handed to Z3 never exceeds the true u*.
+    """
+    if a < 0:
+        raise ValueError("power cap a must be >= 0")
+    if curve == "piecewise":
+        # invert exactly, segment by segment, in rationals
+        a_fr = Fraction(str(a))
+        for k in range(1, K + 1):
+            if a_fr <= b[k] + _W * _m[k]:
+                return _W * (k - 1) + (a_fr - b[k]) / _m[k]
+        return None
+    if curve != "exact":
+        raise ValueError("curve must be 'exact' or 'piecewise'")
+    if a >= power_curve(1.0):
+        return None
+    lo, hi = 0.0, 1.0
+    while hi - lo > tol:
+        mid = (lo + hi) / 2
+        if power_curve(mid) <= a:
+            lo = mid
+        else:
+            hi = mid
+    return Fraction(int(lo * 1e9), 10 ** 9)
+
+
 class Objective(Enum):
     WEIGHTED = "weighted"  # eq (3): w_p * p_max + w_e * sum_t P_t (+ tie-break)
     SAT = "sat"  # eqs (12)-(15) only: find any feasible schedule
     PEAK = "peak"  # minimize p_max
     ENERGY = "energy"  # minimize E = sum_t P_t
+    PEAK_BISECTION = "peak_bisection"  # minimize the peak by bisection over SAT checks "peak <= c"
 
 
 class StartEncoding(Enum):
@@ -75,12 +129,18 @@ class PowerEncoding(Enum):
     MIN_LINEAR = "min_linear"  # P_t = min_k l_k(u_t)
 
 
+class PeakMetric(Enum):
+    POWER = "power"  # peak = p_max >= P_t; cap P_t <= a                         (11), (15)
+    UTILIZATION = "utilization"  # peak = u_max >= u_t; cap u_t <= u*, 2u* - u*^1.9 = a
+
+
 @dataclass
 class Job:
     """A job j with arrival A_j and per-step CPU fractions U_{j,tau}; D_j = len(U)."""
     id: str
     A: int  # arrival hour (relative to horizon start)
     U: list  # U[tau] = fraction of CPU capacity used at step tau
+    L: int | None = None  # latest start hour; None = A + slack (set in Optimize)
 
     @property
     # job duration
@@ -94,6 +154,10 @@ class Optimize:
     objective:
         Objective.WEIGHTED - eq (3): w_p * p_max + w_e * sum_t P_t, plus the tie-break
         Objective.SAT      - eqs (12)-(15) only: find any feasible schedule
+        Objective.PEAK_BISECTION - minimize the peak (p_max, or u_max with
+                           PeakMetric.UTILIZATION) by bisection: a series of SAT checks
+                           "is there a schedule with peak <= c?" (see solve_bisection).
+                           No tie-break; timeout_ms applies to each SAT check.
         Objective.PEAK / Objective.ENERGY, or a list of them in priority order,
                            e.g. [Objective.PEAK, Objective.ENERGY], solved
                            lexicographically (OMT), plus the tie-break.
@@ -101,15 +165,29 @@ class Optimize:
     tie_break:      TieBreak.EPSILON (w_t * sum of starts added to the last objective)
                     or TieBreak.LEXICOGRAPHIC (sum of starts minimized after everything else).
     power_encoding: PowerEncoding.SEGMENT_BOOLEANS, .PIECEWISE or .MIN_LINEAR.
+    peak_metric:    PeakMetric.POWER (minimize p_max / cap P_t <= a) or
+                    PeakMetric.UTILIZATION (minimize u_max / cap u_t <= u*, with
+                    u* = u_star(a) computed offline). Since P(u) is increasing, both give the
+                    same PEAK schedule; with UTILIZATION the power curve is not encoded at all
+                    unless the objective needs energy (ENERGY or WEIGHTED). In WEIGHTED, the
+                    peak term becomes w_p * u_max, so the weights trade u (not P) against energy.
     a:      optional power cap, P_t <= a for all t                       (15)
-    slack:  hours a job may be delayed past its arrival (L_j = A_j + slack)
+    precision:    Objective.PEAK_BISECTION only: the search stops once the best schedule's
+                  peak is proven within `precision` of the optimum (default 1e-3 = 3 decimals),
+                  in the units of the peak metric (P for POWER, u for UTILIZATION).
+    u_star_curve: with PeakMetric.UTILIZATION, which curve u* is computed from:
+                  "exact" (2u - u^1.9, the spec's default) or "piecewise" (the model's PWL
+                  curve, making u_t <= u* exactly equivalent to P_t <= a).
+    slack:  hours a job may be delayed past its arrival (L_j = A_j + slack); only used
+            for jobs without their own L (jobs from from_instance carry L)
 
-    The three encoding options can also be overridden per call: build(power_encoding=...).
+    The encoding options can also be overridden per call: build(power_encoding=...).
     """
 
     def __init__(self, J, H, slack=0, objective=Objective.WEIGHTED, w_p=1.0, w_e=1.0, w_t=1e-4,
                  a=None, timeout_ms=None, start_encoding=StartEncoding.BOOL_ONE_HOT,
-                 tie_break=TieBreak.EPSILON, power_encoding=PowerEncoding.SEGMENT_BOOLEANS):
+                 tie_break=TieBreak.EPSILON, power_encoding=PowerEncoding.SEGMENT_BOOLEANS,
+                 peak_metric=PeakMetric.POWER, u_star_curve="exact", precision=1e-3):
         self.J = list(J)
         self.H = H
         self.T = range(H)
@@ -118,7 +196,7 @@ class Optimize:
         if objective in (Objective.PEAK, Objective.ENERGY):
             objective = (objective,)
         if isinstance(objective, Objective):
-            if objective not in (Objective.WEIGHTED, Objective.SAT):
+            if objective not in (Objective.WEIGHTED, Objective.SAT, Objective.PEAK_BISECTION):
                 raise ValueError(f"unsupported objective {objective}")
         else:
             objective = tuple(objective)
@@ -133,13 +211,17 @@ class Optimize:
         self.start_encoding = StartEncoding(start_encoding)
         self.tie_break = TieBreak(tie_break)
         self.power_encoding = PowerEncoding(power_encoding)
+        self.peak_metric = PeakMetric(peak_metric)
+        self.u_star_curve = u_star_curve
+        self.precision = precision  # PEAK_BISECTION: stop once upper - lower bound <= precision
 
         self.S = {}  # j -> S_j
         for j in self.J:
-            # minimum latest slack or deadline
-            L = min(j.A + slack, H - j.D)
+            # latest start: from the job if given (collect_jobs), else arrival + slack;
+            # capped so the job still finishes inside the horizon
+            L = min(j.A + slack if j.L is None else j.L, H - j.D)
             if j.A < 0 or L < j.A:
-                raise ValueError(f"job {j.id} (A={j.A}, D={j.D}) does not fit in H={H}")
+                raise ValueError(f"job {j.id} (A={j.A}, L={j.L}, D={j.D}) does not fit in H={H}")
             # possible start times for j
             self.S[j.id] = range(j.A, L + 1)
 
@@ -150,54 +232,29 @@ class Optimize:
         # one-hot bool starts / integer starts, utilizations, piecewise vars for u, power
         self.x, self.start, self.u, self.sigma, self.delta, self.P = {}, {}, {}, {}, {}, {}
         self.p_max = None
+        self.u_max = None
 
     # ---- construction -------------------------------------------------
 
     @classmethod
-    def from_dataframe(cls, df, capacity=None, H=24, t0=None, max_jobs=None, **kwargs):
-        """Build J from the output of data_processsing.read_data.
+    def from_instance(cls, instance="jobs_small.json", H=collect_jobs.H, **kwargs):
+        """Build J from an instance written by collect_jobs.py (the same input the other solvers use).
 
-        A_j  = first hour the collection appears (relative to t0)
-        D_j  = last - first + 1 hours
-        U_jt = total_cpus / capacity at each step (0 for hours with no record)
-
-        df:       pandas DataFrame with one row per (collection, hour), as returned by
-                  read_data. Columns used:
-                      collection_id  str    job id (Borg collection); becomes Job.id
-                      t              int    absolute hour since May 1 00:00
-                      total_cpus     float  CPUs the collection used in hour t
-                  (read_data also returns `day` and `hour`, which are ignored here.)
-                  Each (collection_id, t) pair appears at most once.
-        H:        horizon length in hours. Default = span of `t` in df.
-        t0:       absolute hour mapped to t = 0. Default = min `t` in df.
-        capacity: total CPUs of the platform. Default = the observed peak hourly CPU
-                  of the selected jobs, so the trace's own schedule satisfies u_t <= 1.
-        max_jobs: keep only the largest jobs by total CPU (Z3 won't scale to ~100k+).
+        instance: a path to the JSON file (loaded with collect_jobs.load_instance), or the
+                  already-loaded dict. Format:
+                      {"jobs": {collection_id: {"A": int, "L": int, "U": [float, ...]}}}
+                  A = arrival hour, L = latest start hour (slack already drawn by
+                  collect_jobs), U[tau] = CPU used at step tau of the run, used as-is as
+                  the fraction of capacity (no rescaling, matching optisolver.py).
+        H:        planning horizon; defaults to collect_jobs.H (24).
+        **kwargs: passed to Optimize (objective, encodings, a, timeout_ms, ...).
+                  `slack` is ignored, since each job's L comes from the file.
         """
-        if t0 is None:
-            t0 = int(df["t"].min())
-        if H is None:
-            H = int(df["t"].max()) - t0 + 1
-        df = df[(df["t"] >= t0) & (df["t"] < t0 + H)]
-
-        if max_jobs is not None:
-            keep = df.groupby("collection_id")["total_cpus"].sum().nlargest(max_jobs).index
-            df = df[df["collection_id"].isin(keep)]
-        if capacity is None:
-            capacity = float(df.groupby("t")["total_cpus"].sum().max())
-
-        J = []
-        for cid, g in df.groupby("collection_id"):
-            first, last = int(g["t"].min()), int(g["t"].max())
-            usage = dict(zip(g["t"].astype(int), g["total_cpus"]))
-            # floor to 6 decimals so rounding never pushes the trace's own schedule above u_t = 1
-            U = [math.floor(float(usage.get(t, 0.0)) / capacity * 1e6) / 1e6 for t in range(first, last + 1)]
-            J.append(Job(id=str(cid), A=first - t0, U=U))
-
-        inst = cls(J, H, **kwargs)
-        inst.t0 = t0
-        inst.capacity = capacity
-        return inst
+        if not isinstance(instance, dict):
+            instance = collect_jobs.load_instance(instance)
+        J = [Job(id=str(cid), A=int(d["A"]), U=[float(v) for v in d["U"]], L=int(d["L"]))
+             for cid, d in instance["jobs"].items()]
+        return cls(J, H, **kwargs)
 
     # ---- start encodings ---------------------------------------------
 
@@ -288,7 +345,7 @@ class Optimize:
 
     # ---- build -------------------------------------------------------
 
-    def build(self, start_encoding=None, tie_break=None, power_encoding=None):
+    def build(self, start_encoding=None, tie_break=None, power_encoding=None, peak_metric=None):
         """Build the z3.Optimize instance. Any option passed here overrides the one from __init__."""
         if start_encoding is not None:
             self.start_encoding = StartEncoding(start_encoding)
@@ -296,6 +353,8 @@ class Optimize:
             self.tie_break = TieBreak(tie_break)
         if power_encoding is not None:
             self.power_encoding = PowerEncoding(power_encoding)
+        if peak_metric is not None:
+            self.peak_metric = PeakMetric(peak_metric)
         self._reset_vars()
 
         opt = z3.Optimize()
@@ -313,31 +372,51 @@ class Optimize:
             PowerEncoding.MIN_LINEAR: self.power_min_linear,
         }[self.power_encoding]
 
+        by_util = self.peak_metric is PeakMetric.UTILIZATION
+        # the power curve is only needed for a power peak/cap or for energy
+        needs_power = (not by_util or self.objective is Objective.WEIGHTED
+                       or (isinstance(self.objective, tuple) and Objective.ENERGY in self.objective))
+        cap_u = u_star(self.a, self.u_star_curve) if (by_util and self.a is not None) else None
+
         for t in self.T:
             self.util_t_leq_1(opt, t)
-            self.P[t] = z3.Real(f"P_{t}")
-            power(opt, t)
-            opt.add(self.P[t] >= 0)
+            if needs_power:
+                self.P[t] = z3.Real(f"P_{t}")
+                power(opt, t)
+                opt.add(self.P[t] >= 0)
 
             if self.a is not None:
-                opt.add(self.P[t] <= self.a)  # (15)
+                if not by_util:
+                    opt.add(self.P[t] <= self.a)  # (15)
+                elif cap_u is not None:
+                    opt.add(self.u[t] <= _Q(cap_u))  # u_t <= u*, equivalent to P(u_t) <= a
 
-        # P_t <= p_max   (11)
-        self.p_max = z3.Real("p_max")
-        opt.add(self.p_max >= 0)
-        for t in self.T:
-            opt.add(self.P[t] <= self.p_max)
+        if by_util:
+            # u_t <= u_max
+            self.u_max = z3.Real("u_max")
+            opt.add(self.u_max >= 0)
+            for t in self.T:
+                opt.add(self.u[t] <= self.u_max)
+            peak = self.u_max
+        else:
+            # P_t <= p_max   (11)
+            self.p_max = z3.Real("p_max")
+            opt.add(self.p_max >= 0)
+            for t in self.T:
+                opt.add(self.P[t] <= self.p_max)
+            peak = self.p_max
+        self.peak = peak  # the variable PEAK / PEAK_BISECTION minimize
 
-        E = z3.Sum([self.P[t] for t in self.T])
+        E = z3.Sum([self.P[t] for t in self.T]) if needs_power else None
         # builds tie-breaker sum
         start_sum = self._start_sum()
 
-        if self.objective is Objective.SAT:
-            goals = []
+        if self.objective in (Objective.SAT, Objective.PEAK_BISECTION):
+            goals = []  # bisection adds its caps itself, one SAT check at a time
         elif self.objective is Objective.WEIGHTED:  # (3)
-            goals = [self.w_p * self.p_max + self.w_e * E]
+            goals = [self.w_p * peak + self.w_e * E]
         else:  # lexicographic OMT over the priority list
-            terms = {Objective.PEAK: self.p_max, Objective.ENERGY: E}
+            terms = {Objective.PEAK: peak, Objective.ENERGY: E}
             goals = [terms[o] for o in self.objective]
 
         if goals:
@@ -365,6 +444,8 @@ class Optimize:
         """
         if self.opt is None:
             self.build()
+        if self.objective is Objective.PEAK_BISECTION:
+            return self.solve_bisection()
         status = self.opt.check()
         if status == z3.unsat:
             print("solver returned unsat: no feasible schedule")
@@ -376,24 +457,117 @@ class Optimize:
             except z3.Z3Exception:
                 print(f"solver returned unknown ({reason}) before finding any schedule")
                 return None
+            # With nothing to optimize (SAT) or before the first schedule is found, the model
+            # left after a timeout is just a partial guess; only return it if it is a real schedule.
+            if not all(z3.is_true(mdl.eval(c, model_completion=True)) for c in self.opt.assertions()):
+                print(f"solver returned unknown ({reason}) before finding any schedule")
+                return None
             print(f"solver returned unknown ({reason}); returning best schedule found, not proven optimal")
         else:
             mdl = self.opt.model()
+        result = self._result(mdl)
+        result["optimal"] = status == z3.sat  # False = time ran out before optimality was proven
+        return result
+
+    def _result(self, mdl):
+        """Read a schedule, u_t, P_t and its peak / energy out of a model."""
         if self.start_encoding is StartEncoding.BOOL_ONE_HOT:
             start = {jid: next(s for s, x in xs.items() if z3.is_true(mdl.eval(x, model_completion=True)))
                      for jid, xs in self.x.items()}
         else:
             start = {jid: mdl.eval(s, model_completion=True).as_long() for jid, s in self.start.items()}
         u = {t: _to_float(mdl.eval(self.u[t])) for t in self.T}
-        P = {t: _to_float(mdl.eval(self.P[t])) for t in self.T}
+        if self.P:
+            P = {t: _to_float(mdl.eval(self.P[t])) for t in self.T}
+        else:  # power curve not encoded (UTILIZATION peak): evaluate the same curve afterwards
+            P = {t: pwl_power(u[t]) for t in self.T}
         return {
             "start": start,  # job id -> chosen s (relative hour; add self.t0 for absolute)
             "u": u,
             "P": P,
             "p_max": max(P.values(), default=0.0),
+            "u_max": max(u.values(), default=0.0),
             "E": sum(P.values()),
-            "optimal": status == z3.sat,  # False = time ran out before optimality was proven
         }
+
+    def _peak_of(self, mdl):
+        """Exact peak of a model's schedule: max_t P_t (POWER) or max_t u_t (UTILIZATION)."""
+        u_max = max((_to_fraction(mdl.eval(self.u[t])) for t in self.T), default=Fraction(0))
+        if self.peak_metric is PeakMetric.UTILIZATION:
+            return u_max
+        # P is increasing in u, so max_t P(u_t) = P(max_t u_t); same curve as the encoded P_t
+        return pwl_power_exact(u_max)
+
+    def solve_bisection(self, precision=None):
+        """Minimize the peak by bisection over SAT checks.
+
+        Lower bound: no hour can be below the average load (total work / H) or below the
+        largest single U, so u_max >= max(those); for POWER this is mapped through the curve.
+        Upper bound: the peak of a first schedule found with no cap.
+        Each step asks "is there a schedule with peak <= c?" for c = midpoint:
+            sat     -> upper bound = the actual peak of the schedule found (often < c)
+            unsat   -> lower bound = c
+            unknown -> stop (that check hit timeout_ms) and return the best schedule so far.
+        The model is built once; each cap is added with push/pop, so Z3 keeps what it learned.
+
+        Returns the best schedule's result dict plus:
+            lower_bound, upper_bound  the optimum peak is proven to lie in [lower, upper]
+            optimal                   True when upper - lower <= precision
+            checks                    list of (cap, status, seconds) for every SAT check
+        """
+        precision = Fraction(str(self.precision if precision is None else precision))
+        if self.opt is None:
+            self.build()
+        opt = self.opt
+        checks = []
+
+        def check(cap):
+            if cap is not None:
+                opt.push()
+                opt.add(self.peak <= _Q(cap))
+            t = time.time()
+            status = opt.check()
+            mdl = opt.model() if status == z3.sat else None
+            if cap is not None:
+                opt.pop()
+            checks.append((None if cap is None else float(cap), str(status), round(time.time() - t, 3)))
+            return status, mdl
+
+        status, mdl = check(None)
+        if status != z3.sat:
+            print("no feasible schedule" if status == z3.unsat else
+                  f"first SAT check returned unknown ({opt.reason_unknown()})")
+            return None
+        best, hi = mdl, self._peak_of(mdl)
+        # total CPU all jobs need
+        work = sum((Fraction(v) for j in self.J for v in j.U), Fraction(0))
+        # lower bound on peak util
+        # work / self.H is the average load when spreading work evenly
+        # compared with largest U used by a job
+        u_lb = max([work / self.H] + [Fraction(v) for j in self.J for v in j.U])
+        lo = u_lb if self.peak_metric is PeakMetric.UTILIZATION else pwl_power_exact(u_lb)
+
+        while hi - lo > precision:
+            mid = (lo + hi) / 2
+            status, mdl = check(mid)
+            if status == z3.sat:
+                best, hi = mdl, self._peak_of(mdl)
+            elif status == z3.unsat:
+                lo = mid
+            else:
+                print(f"SAT check for peak <= {float(mid):.6f} returned unknown "
+                      f"({opt.reason_unknown()}); stopping with gap {float(hi - lo):.6f}")
+                break
+
+        result = self._result(best)
+        result.update(lower_bound=float(lo), upper_bound=float(hi), optimal=hi - lo <= precision,
+                      checks=checks)
+        return result
+
+
+def _to_fraction(v):
+    """Exact Fraction from a z3 rational value."""
+    return Fraction(v.numerator_as_long(), v.denominator_as_long())
 
 
 def _to_float(v):

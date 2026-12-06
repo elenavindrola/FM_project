@@ -181,8 +181,58 @@ def encode_power_piecewise(env, utilization, power):
             segment_imply_line = msat_make_or(env, not_in_segment, power_on_line)
             msat_assert_formula(env, segment_imply_line)
 
-def encode_power_segment_boolean(env, utilization, power):
-    raise NotImplementedError
+
+def encode_power_segment_booleans(env, utilization, power):
+    bool_type = msat_get_bool_type(env)
+    real_type = msat_get_rational_type(env)
+    width = make_number(env, SEGMENT_WIDTH)
+    nsegments = len(SEGMENT_SLOPES)
+
+    # Each hour gets its own set of segment variables and constraints
+    for hour in range(H):
+        utilization_t = utilization[hour]
+        power_t = power[hour]
+
+        sigma = []
+        power_terms = []
+
+        # For each segment: sigma is how much utilization falls in it, between 0 and WIDTH,
+        # and it contributes slope * sigma to the power
+        for k in range(nsegments):
+            segment = make_var(env, f"sigma_{k}_{hour}", real_type)
+            sigma.append(segment)
+
+            segment_nonnegative = msat_make_leq(env, make_number(env, 0), segment)
+            msat_assert_formula(env, segment_nonnegative)
+            segment_at_most_width = msat_make_leq(env, segment, width)
+            msat_assert_formula(env, segment_at_most_width)
+
+            power_term = multiply(env, SEGMENT_SLOPES[k], segment)
+            power_terms.append(power_term)
+
+        # For each segment except the last: the next segment can be used only if this one is full
+        for k in range(nsegments - 1):
+            full = make_var(env, f"delta_{k}_{hour}", bool_type)
+            width_if_full = value_if(env, SEGMENT_WIDTH, full)
+
+            # (8): sigma[k] >= WIDTH * full
+            current_is_filled = msat_make_leq(env, width_if_full, sigma[k])
+            msat_assert_formula(env, current_is_filled)
+
+            # (9): sigma[k + 1] <= WIDTH * full
+            next_is_allowed = msat_make_leq(env, sigma[k + 1], width_if_full)
+            msat_assert_formula(env, next_is_allowed)
+
+        # (7): utilization is the sum of the segments
+        sigma_total = add(env, sigma)
+        utilization_is_sigma_total = msat_make_equal(env, utilization_t, sigma_total)
+        msat_assert_formula(env, utilization_is_sigma_total)
+
+        # (10): power is the sum of slope * sigma
+        power_total = add(env, power_terms)
+        power_is_total = msat_make_equal(env, power_t, power_total)
+        msat_assert_formula(env, power_is_total)
+
 
 def encode_power_min_linear_functions(env, utilization, power):
     # Concave curve: take the minimum result of all the linear functions
@@ -204,7 +254,8 @@ def encode_power_min_linear_functions(env, utilization, power):
 POWER_ENCODINGS = {
     "ite": encode_power_ite,
     "piecewise": encode_power_piecewise,
-    "min_linear": encode_power_min_linear_functions
+    "min_linear": encode_power_min_linear_functions,
+    "segment_boolean": encode_power_segment_booleans
 
 }
 

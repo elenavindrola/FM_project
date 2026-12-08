@@ -1,3 +1,4 @@
+import csv
 import sys
 import collect_jobs
 from fractions import Fraction
@@ -12,8 +13,10 @@ from optimathsat import *
 H = 24 # Planning horizon / Deadline (all jobs must finish within it)
 SEGMENT_WIDTH = 0.2
 SEGMENT_SLOPES = [1.7651, 1.3582, 0.9824, 0.6221, 0.2722]
-OBJECTIVE_WEIGHTS = {"peak power": (1, 0, 0), "balanced": (0.5, 0.5, 0)}
+OBJECTIVE_WEIGHTS = {"peak power": (1, 0), "balanced": (0.5, 0.5), "total energy": (0, 1)}  # (w_p, w_e)
 POWER_CAP = 0.8
+TRIALS = 10 # Number of times each setting is solved; the times are averaged
+SUBSET_DIR = Path(__file__).parent / "job_subsets"
 
 # msat_solve runs in C, so let we need to add this to let Ctrl-C kill the process
 signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -277,10 +280,12 @@ def encode_constraint_power(env, u, p, p_max, power_encoding):
     encode_power = POWER_ENCODINGS[power_encoding]
     encode_power(env, u, p)
 
-def solve(instance, w_p, w_e, w_t, power_encoding):
-    # Model generation true so we can get the actual job schedule output
+def solve(instance, w_p, w_e, w_t, power_encoding, lexicographic):
+    # Model generation true so we can get the actual job schedule output. Also use lex instead of w_t
     cfg = msat_create_config()
     msat_set_option(cfg, "model_generation", "true")
+    if lexicographic:
+        msat_set_option(cfg, "opt.priority", "lex") 
     env = msat_create_opt_env(cfg)
     try:
         # Encode the constraints and variables
@@ -295,16 +300,26 @@ def solve(instance, w_p, w_e, w_t, power_encoding):
         total_power = add(env, p)
         energy_term = multiply(env, w_e, total_power)
 
-        # Tiebreaker: sum the total start hours weighted by w_t, so as we minimize we prefer the smaller sum => earlier start
+        # Tiebreaker: sum the total start hours weighted by w_t, so as we minimize we prefer the smaller sum => earlier start. 
+        # Otherwise, we use lexicographic ordering
         start_hours = list()
         for (job, start), x in start_vars.items():
             start_hours.append(value_if(env, start, x))
         total_start_hours = add(env, start_hours)
-        tie_break_term = multiply(env, w_t, total_start_hours)
 
-        weighted_sum = add(env, [peak_term, energy_term, tie_break_term])
-        objective = msat_make_minimize(env, weighted_sum)
-        msat_assert_objective(env, objective)
+        if lexicographic:
+            weighted_sum = add(env, [peak_term, energy_term])
+            objective = msat_make_minimize(env, weighted_sum)
+            msat_assert_objective(env, objective)
+
+            last_objective = msat_make_minimize(env, total_start_hours)
+            msat_assert_objective(env, last_objective)
+        else:
+            tie_break_term = multiply(env, w_t, total_start_hours)
+            weighted_sum = add(env, [peak_term, energy_term, tie_break_term])
+            objective = msat_make_minimize(env, weighted_sum)
+            msat_assert_objective(env, objective)
+            last_objective = objective
         encode_time = time.perf_counter() - t0
 
         # Solve
@@ -313,7 +328,7 @@ def solve(instance, w_p, w_e, w_t, power_encoding):
         solve_time = time.perf_counter() - t0
         result = {"sat": status == MSAT_SAT, "encode_time": encode_time, "solve_time": solve_time}     
         if result["sat"]:
-            msat_load_objective_model(env, objective)
+            msat_load_objective_model(env, last_objective)
 
             # Dictionary of start hour of each job, corresponding to the ones whose start variable is true
             # First constraint guarantee only one is true per job
@@ -347,20 +362,63 @@ def print_schedule_report(instance, result):
         print(f"  {t:2d}  {u:.3f}  {p:.3f}")
 
 
-instance = collect_jobs.load_instance('jobs_small.json')
-for objective in OBJECTIVE_WEIGHTS:
-    for power_encoding in POWER_ENCODINGS:
-        w_p, w_e, w_t = OBJECTIVE_WEIGHTS[objective]
-        result = solve(instance, w_p, w_e, w_t, power_encoding)
-            # The heading says SAT or UNSAT depending on the result
-        status_text = "SAT" if result["sat"] else "UNSAT"
-        print(f"=== Minimize {objective}. Encoding {power_encoding}: {status_text} ===")
+def average_times(instance, w_p, w_e, w_t, power_encoding, lexicographic):
+    """
+    Solve the same setting TRIALS times and return the average encode, solve and total time,
+    plus the average peak power and total energy of the schedules.
+    """
+    encode_sum = 0
+    solve_sum = 0
+    peak_sum = 0
+    energy_sum = 0
+    for trial in range(TRIALS):
+        result = solve(instance, w_p, w_e, w_t, power_encoding, lexicographic)
+        encode_sum += result["encode_time"]
+        solve_sum += result["solve_time"]
 
-        # Only a satisfiable run has a schedule to report
+        # Only a SAT trial has a schedule. An UNSAT time is not comparable with a SAT time
         if result["sat"]:
-            # print_schedule_report(instance, result)
-            print(f"peak={max(result['p']):.4f}  energy={sum(result['p']):.4f}")
+            trial_peak = max(result["p"])
+            trial_energy = sum(result["p"])
+            peak_sum += trial_peak
+            energy_sum += trial_energy
 
-        # Timings are available whether or not the run was satisfiable
-        print(f"encode={result['encode_time']:.3f}s  solve={result['solve_time']:.3f}s\n")
+    encode_time = encode_sum / TRIALS
+    solve_time = solve_sum / TRIALS
+    total_time = encode_time + solve_time
 
+    peak_power = peak_sum / TRIALS
+    total_energy = energy_sum / TRIALS
+    return encode_time, solve_time, total_time, peak_power, total_energy
+
+
+instance_paths = SUBSET_DIR.glob("*.json")
+instance_paths = sorted(instance_paths)
+
+with open("encoding.csv", "w", newline="") as encoding_file, open("tiebreak.csv", "w", newline="") as tie_break_file:
+    encoding_writer = csv.writer(encoding_file)
+    encoding_writer.writerow(["njobs", "objective", "encoding", "encode_time", "solve_time", "total_time", "peak_power", "total_energy"])
+    
+    tie_break_writer = csv.writer(tie_break_file)
+    tie_break_writer.writerow(["njobs", "tie_break", "encoding", "encode_time", "solve_time", "total_time", "peak_power", "total_energy"])
+
+    for instance_path in instance_paths:
+        instance = collect_jobs.load_instance(instance_path)
+        njobs = len(instance["jobs"])
+
+        # Experiment 1: every objective and encoding, lexicographic tie-break with w_t = 0
+        for objective in OBJECTIVE_WEIGHTS:
+            w_p, w_e = OBJECTIVE_WEIGHTS[objective]
+            for power_encoding in POWER_ENCODINGS:
+                print
+                encode_time, solve_time, total_time, peak_power, total_energy = average_times(instance, w_p, w_e, 0, power_encoding, True)
+                encoding_writer.writerow([njobs, objective, power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])
+
+        # Experiment 2: balanced objective only, lexicographic tie-break against w_t = 0.001 in the objective
+        w_p, w_e = OBJECTIVE_WEIGHTS["balanced"]
+        for power_encoding in POWER_ENCODINGS:
+            encode_time, solve_time, total_time, peak, energy = average_times(instance, w_p, w_e, 0, power_encoding, True)
+            tie_break_writer.writerow([njobs, "lexicographic", power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])
+
+            encode_time, solve_time, total_time, peak, energy = average_times(instance, w_p, w_e, 0.001, power_encoding, False)
+            tie_break_writer.writerow([njobs, "w_t=0.001", power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])

@@ -1,3 +1,5 @@
+#command to run experiments 'python cvc5-gurobi.py job_subsets/level_03_n30.json'
+
 #SMT
 import time
 import cvc5 #solver engine
@@ -6,6 +8,7 @@ import compute_mks #slope calculator
 import json #raw data
 import gurobipy as gp
 from gurobipy import GRB
+import sys
 
 # Initialize cvc5 Solver
 slv = cvc5.Solver()
@@ -27,14 +30,15 @@ def cvc5_sum(*terms):
 T = 24 #planning horizon in hours
 a = "0.8" #power cap
 
-with open("jobs.json", "r") as file:
+subset_path = sys.argv[1]
+
+with open(subset_path, "r") as file:
     raw_data = json.load(file)["jobs"]
 
 jobs = {}
 for j, data in raw_data.items():
-    #filter only jobs whose cpu stays <= 0.1 at every time slot 
-    # otherwise it returns unsat bc there are too many jobs that can't shift
-    if all(val <= 0.1 for val in data["U"]): 
+    #filter only jobs whose cpu stays <= x at every time slot 
+    if all(val <= 1 for val in data["U"]): 
         # nested dictionary (similar to json)
         jobs[j] = {
             "A": data["A"],
@@ -45,8 +49,8 @@ for j, data in raw_data.items():
             "U": [f"{val:.8f}" for val in data["U"]],
         }
         #omt takes too long, option to cut the data to solve in a reasonable time
-        if len(jobs) == 10:
-            break
+        # if len(jobs) == 10:
+        #     break
 
 # Fetch the slopes dynamically and format them as strings for cvc5
 slopes = [f"{m:.4f}" for m in compute_mks.slopes] 
@@ -161,7 +165,7 @@ for t in range(T):
 #OMT
 
 # Adjustable objective weights
-w_e = "1.0"     # Weight for total energy: sum(P_t)
+w_e = "0.5"     # Weight for total energy: sum(P_t)
 w_p  = "0.5"     # Weight for peak power: max(P_t)
 w_t   = "0.0001"  # Tie-breaker weight (keep << w_energy and w_peak)
 
@@ -183,6 +187,7 @@ for j in jobs:
     for s, bit in x[j].items():
         if s > 0: #starting at s 0, penalty = 0, so can skip
             penalty = slv.mkTerm(Kind.MULT, slv.mkReal(w_t), slv.mkReal(str(s)))
+            #if true (job starts at s), penalty = w_t*s, else 0
             tie_terms.append(slv.mkTerm(Kind.ITE, bit, penalty, slv.mkReal("0.0")))
 tie_penalty = cvc5_sum(*tie_terms)
 
@@ -196,12 +201,17 @@ obj_expr = cvc5_sum(
 slv.assertFormula(slv.mkTerm(Kind.EQUAL, Z, obj_expr))
 
 # Set variables, Solve and Extract Results
+s_start = time.perf_counter()
 result = slv.checkSat()
+s_elapsed = time.perf_counter() - s_start
 print("Satisfiability:", result)
+print(f"Solve Time SAT: {s_elapsed:.4f}s")
 
 #optimization loop for cvc5
 if result.isSat():
+    
     start_time = time.perf_counter()
+    
     #initialize best_Z with Z
     best_Z = slv.getValue(Z).getRealValue()
 
@@ -219,8 +229,9 @@ if result.isSat():
     #set the latest satisfiable best_Z found to be equal to Z
     slv.assertFormula(slv.mkTerm(Kind.EQUAL, Z, slv.mkReal(best_Z)))
     slv.checkSat()  # refresh model with Z = best_Z
+    
     elapsed = time.perf_counter() - start_time
-
+    
     print("\nSchedule:")
     for j in jobs:
         for s, bit in x[j].items():
@@ -231,13 +242,19 @@ if result.isSat():
     for t in range(T):
         u_val = float(slv.getValue(u[t]).getRealValue())
         p_val = float(slv.getValue(P[t]).getRealValue())
-        print(f"  Hour {t}: CPU = {u_val:.2f}, Power = {p_val:.3f}")
+        print(f"  Hour {t}: CPU = {u_val:.5f}, Power = {p_val:.3f}")
         
+    print(f"Solve Time cvc5: {elapsed:.4f}s")
+    print(f"Optimal Objective (Z): {float(best_Z):.5f}")
+    print(f"Total Energy:          {float(slv.getValue(total_energy).getRealValue()):.3f}")
+    print(f"Peak Power:            {float(slv.getValue(P_peak).getRealValue()):.3f}")
+   
 #Gurobi MILP (mixed-integer-linear-programming)
+environment = gp.Env(params={"OutputFlag": 0}) #do not print gurobi flags
+#arbitrarily name model dc_milp - datacenter milp
+m = gp.Model("dc_milp", env=environment)
 
 if result.isSat():
-    environment = gp.Env(params={"OutputFlag": 0}) #do not print gurobi flags
-    m = gp.Model("dc_milp", env=environment)
 
     #redefine variables for MILP
     x_g = {}
@@ -309,7 +326,7 @@ if result.isSat():
     m.optimize()
     g_elapsed = time.perf_counter() - g_start
 
-print(f"Solve Time:        gurobi: {g_elapsed:.4f}s | cvc5: {elapsed:.4f}s")
-print(f"Optimal Objective (Z): {m.ObjVal:.5f}")
-print(f"Total Energy:      {total_energy_g.getValue():.3f}")
-print(f"Peak Power:        {P_peak_g.X:.3f}")
+    print(f"Solve Time gurobi: {g_elapsed:.4f}s")
+    print(f"Optimal Objective (Z): {m.ObjVal:.5f}")
+    print(f"Total Energy:      {total_energy_g.getValue():.3f}")
+    print(f"Peak Power:        {P_peak_g.X:.3f}")

@@ -19,7 +19,7 @@ SEGMENT_WIDTH = 0.2
 SEGMENT_SLOPES = [1.7651, 1.3582, 0.9824, 0.6221, 0.2722]
 OBJECTIVE_WEIGHTS = {"peak power": (1, 0), "balanced": (0.5, 0.5), "total energy": (0, 1)}  # (w_p, w_e)
 POWER_CAP = 0.8
-TRIALS = 3
+TRIALS = 1
 SUBSET_DIR = Path(__file__).parent / "job_subsets"
 
 # msat_solve runs in C, so let we need to add this to let Ctrl-C kill the process
@@ -28,6 +28,10 @@ signal.signal(signal.SIGINT, signal.SIG_DFL)
 # ---- Helper functions from msat -----
 def make_number(env, v):
     return msat_make_number(env, str(Fraction(v).limit_denominator(10**9)))
+
+def make_exact_number(env, v):
+    # The value exactly as written in decimal (e.g. in the JSON), the same number z3 and cvc5 use
+    return msat_make_number(env, str(Fraction(repr(v))))
 
 def add(env, terms):
     total = make_number(env, 0)
@@ -111,8 +115,10 @@ def encode_constraint_utilization(env ,instance, x, u):
         # For this start, go through all its possible utilization
         for start in get_start_hours(instance, job):
             for step, cpu in enumerate(cpu_per_hour):
+                if cpu == 0:  # skip zero-usage steps (as z3 / cvc5 / gurobi do)
+                    continue
                 hour = start + step
-                cpu_if_started = value_if(env, cpu, x[job, start])
+                cpu_if_started = msat_make_term_ite(env, x[job, start], make_exact_number(env, cpu), make_number(env, 0))
                 cpu_by_hour[hour].append(cpu_if_started)
 
     for hour in range(H):
@@ -284,10 +290,11 @@ def encode_constraint_power(env, u, p, p_max, power_encoding):
     encode_power = POWER_ENCODINGS[power_encoding]
     encode_power(env, u, p)
 
-def solve(instance, w_p, w_e, w_t, power_encoding, lexicographic, time_limit):
+def solve(instance, w_p, w_e, w_t, power_encoding, lexicographic, time_limit, sat_only=False):
     # Model generation true so we can get the actual job schedule output. Also use lex instead of w_t
     cfg = msat_create_config()
     msat_set_option(cfg, "model_generation", "true")
+    msat_set_option(cfg, "opt.strategy", "lin")  # linear search: the default (bin) gets stuck proving the objective >= 0
     if lexicographic:
         msat_set_option(cfg, "opt.priority", "lex") 
     env = msat_create_opt_env(cfg)
@@ -311,7 +318,9 @@ def solve(instance, w_p, w_e, w_t, power_encoding, lexicographic, time_limit):
             start_hours.append(value_if(env, start, x))
         total_start_hours = add(env, start_hours)
 
-        if lexicographic:
+        if sat_only:
+            pass  # SMT only: no objective, stop at the first schedule found
+        elif lexicographic:
             weighted_sum = add(env, [peak_term, energy_term])
             objective = msat_make_minimize(env, weighted_sum)
             msat_assert_objective(env, objective)
@@ -329,21 +338,28 @@ def solve(instance, w_p, w_e, w_t, power_encoding, lexicographic, time_limit):
 
         # Solve
         t0 = time.perf_counter()
-        deadline = t0 + time_limit
+        # time_limit None: no limit inside, the shell's timeout stops the process
+        if time_limit is not None:
+            deadline = t0 + time_limit
 
-        # The solver calls this every so often while searching, and stops once it returns True
-        def time_is_up():
-            return time.perf_counter() > deadline
+            # The solver calls this every so often while searching, and stops once it returns True
+            def time_is_up():
+                return time.perf_counter() > deadline
 
-        msat_set_termination_test(env, time_is_up)
-        msat_solve(env)
+            msat_set_termination_test(env, time_is_up)
+        status = msat_solve(env)
         solve_time = time.perf_counter() - t0
 
         # Load the solution found so far
-        load_failed = msat_load_objective_model(env, objective)
-        if lexicographic:
-            msat_load_objective_model(env, tie_break)
+        if sat_only:
+            load_failed = status != MSAT_SAT
+        else:
+            load_failed = msat_load_objective_model(env, objective)
+            if lexicographic:
+                msat_load_objective_model(env, tie_break)
         result = {"sat": not load_failed, "encode_time": encode_time, "solve_time": solve_time}
+        # False when time_limit ran out first: the schedule is the best found, not proven optimal
+        result["optimal"] = sat_only or msat_objective_result(env, tie_break if lexicographic else objective) == MSAT_OPT_SAT_OPTIMAL
 
         # We obtained SAT results so get the schedule
         if result["sat"]:
@@ -416,15 +432,29 @@ def average_times(instance, w_p, w_e, w_t, power_encoding, lexicographic, time_l
         total_energy = energy_sum / solved_trials
     return encode_time, solve_time, total_time, peak_power, total_energy
 
+# compare.sh: python optisolver.py INSTANCE [sat | W_T] [balanced | peak] [TIME_LIMIT]
+# Prints RESULT,ok (proven optimal, or any schedule for sat), 
+# RESULT,best (TIME_LIMIT ran out first: best schedule found) or RESULT,error
+if len(sys.argv) > 1:
+    instance = collect_jobs.load_instance(sys.argv[1])
+    mode = sys.argv[2] if len(sys.argv) > 2 else "0.0001"
+    w_p, w_e = OBJECTIVE_WEIGHTS["peak power" if len(sys.argv) > 3 and sys.argv[3] == "peak" else "balanced"]
+    time_limit = float(sys.argv[4]) if len(sys.argv) > 4 else None
+    result = solve(instance, w_p, w_e, 0 if mode == "sat" else float(mode), "segment_boolean", False,
+                   time_limit, sat_only=mode == "sat")
+    if not result["sat"]:
+        print("RESULT,error")
+    else:
+        peak, energy = max(result["p"]), sum(result["p"])
+        status = "ok" if result["optimal"] else "best"
+        print(f"RESULT,{status},{result['encode_time'] + result['solve_time']:.4f},{w_p * peak + w_e * energy:.6f},{peak:.6f},{energy:.6f}")
+    sys.exit(0)
 
 instance_paths = SUBSET_DIR.glob("*.json")
 instance_paths = sorted(instance_paths)
-with open("encoding.csv", "w", newline="") as encoding_file, open("encoding_time_limit.csv", "w", newline="") as limited_file, open("tiebreak.csv", "w", newline="") as tie_break_file:
+with open("encoding.csv", "w", newline="") as encoding_file, open("tiebreak.csv", "w", newline="") as tie_break_file:
     encoding_writer = csv.writer(encoding_file)
     encoding_writer.writerow(["njobs", "objective", "encoding", "encode_time", "solve_time", "total_time", "peak_power", "total_energy"])
-
-    limited_writer = csv.writer(limited_file)
-    limited_writer.writerow(["njobs", "objective", "encoding", "encode_time", "solve_time", "total_time", "peak_power", "total_energy"])
 
     tie_break_writer = csv.writer(tie_break_file)
     tie_break_writer.writerow(["njobs", "tie_break", "encoding", "encode_time", "solve_time", "total_time", "peak_power", "total_energy"])
@@ -455,14 +485,5 @@ with open("encoding.csv", "w", newline="") as encoding_file, open("encoding_time
                 encoding_writer.writerow([njobs, objective, power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])
                 encoding_file.flush()
 
-        # Experiment 3: experiment 2 again, with short time limit
-        time_limit = 30
-        print(f"Experiment 3: Bounded optimization")
-        for objective in OBJECTIVE_WEIGHTS:
-            w_p, w_e = OBJECTIVE_WEIGHTS[objective]
-            for power_encoding in POWER_ENCODINGS:
-                encode_time, solve_time, total_time, peak_power, total_energy = average_times(instance, w_p, w_e, 0, power_encoding, True, time_limit)
-                limited_writer.writerow([njobs, objective, power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])
-                limited_file.flush()
 
         

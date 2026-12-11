@@ -48,15 +48,13 @@ python z3_optimize.py job_subsets/level_10_n96.json --objective energy --batched
 | `--batch-size N` | 7 for peak, 2 otherwise | Jobs per batch |
 | `--search` | `bisection` for peak; `linear` for weighted and batched energy | How the next target is picked |
 | `--w-p`, `--w-e` | 0.5, 0.5 | Weights for `--objective weighted` |
-| `--cap A` | none | Power cap `P_t ≤ A` |
-| `--cap-curve` | `piecewise` | Curve used to convert the cap (section 3) |
+| `--cap A` | none | Power cap `P_t ≤ A`, on the model's 5-segment power curve |
 | `--timeout-ms` | 15000 full, 2000 batched | Time limit per solver check |
 | `--seed` | Z3's default | Z3 random seed |
 | `--out FILE` | none | Write the summary, the schedule (`start`: job id → start hour) and the hourly `u`/`P` to a JSON file. Works for every objective, full or batched, with or without a cap; nothing is written if no schedule is found. |
 | `--quiet` | off | Hide solver progress messages |
-| `--no-pb` | off | Use the real-arithmetic encoding instead of `QF_FD` (much slower) |
+| `--no-qffd` | off | Use the real-arithmetic encoding instead of `QF_FD` (much slower) |
 | `--no-simplify` | off | Don't pre-fix zero-slack jobs |
-| `--demo` | off | Run a built-in 4-job example |
 
 The command prints a summary: `p_max`, `u_max`, `E`, `weighted`, `optimal`, `time_s`, plus `lower_bound` and `upper_bound` when a full-model bisection run (`--search bisection`) times out before converging, showing the proven range the optimum lies in. 
 

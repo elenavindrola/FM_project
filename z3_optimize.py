@@ -116,10 +116,10 @@ class Objective(Enum):
     WEIGHTED_BISECTION = "weighted_bisection"  # minimize w_p * peak + w_e * E by bisection
 
 # ---- variables for QF FD ---------------------------------------------------
-# pseudo_boolean=True: every U is scaled by this and rounded down to an integer weight
-PB_SCALE = 10 ** 6
-# pseudo_boolean energy: coarser scale for the credit variables (keeps their bit counts small)
-PB_ENERGY_SCALE = 10 ** 4
+# qffd=True: every U is scaled by this and rounded down to an integer weight
+QFFD_SCALE = 10 ** 6
+# qffd energy: coarser scale for the credit variables (keeps their bit counts small)
+QFFD_ENERGY_SCALE = 10 ** 4
 
 # objectives with nothing for OMT to minimize: built on a plain z3.Solver (yes/no checks)
 BISECTION_OBJECTIVES = (Objective.SAT, Objective.PEAK_BISECTION, Objective.ENERGY_BISECTION,
@@ -206,16 +206,16 @@ class Optimize:
     u_star_curve: with PeakMetric.UTILIZATION, which curve u* is computed from:
                   "exact" (2u - u^1.9, the spec's default) or "piecewise" (the model's PWL
                   curve, making u_t <= u* exactly equivalent to P_t <= a).
-    pseudo_boolean: PEAK_BISECTION (with PeakMetric.UTILIZATION), ENERGY_BISECTION,
+    qffd: PEAK_BISECTION (with PeakMetric.UTILIZATION), ENERGY_BISECTION,
                   WEIGHTED_BISECTION or SAT,
                   one-hot starts only.
-                  Builds a model with only the Bool starts x_js: every U is scaled by PB_SCALE
+                  Builds a model with only the Bool starts x_js: every U is scaled by QFFD_SCALE
                   (1e6) and rounded down to an integer weight, so each hour's cap is a
                   pseudo-Boolean constraint sum w * x_js <= floor(c * 1e6), solved on Z3's
                   QF_FD (SAT-based) solver. Rounding down only loosens the caps, so unsat is
                   still a proof for the exact U; peaks are always re-evaluated exactly.
                   ENERGY_BISECTION uses E = m_1 W - sum_k D_k sum_t (u_t - b_k)^+ (see
-                  _build_pb_energy), so "E <= C" becomes one PB constraint on credit bits.
+                  _build_qffd_energy), so "E <= C" becomes one PB constraint on credit bits.
     simplify:     if True, jobs with only one possible start (L_j = A_j) are fixed there and
                   moved into the background load before the model is built. Exact: the
                   optimum does not change, the solver just has fewer variables.
@@ -232,7 +232,7 @@ class Optimize:
                  a=None, timeout_ms=None, start_encoding=StartEncoding.BOOL_ONE_HOT,
                  tie_break=TieBreak.EPSILON, power_encoding=PowerEncoding.SEGMENT_BOOLEANS,
                  peak_metric=PeakMetric.POWER, u_star_curve="exact", precision=1e-3, background=None,
-                 simplify=False, simplify_tol=None, pseudo_boolean=False, search="bisection"):
+                 simplify=False, simplify_tol=None, qffd=False, search="bisection"):
         self.J = list(J)
         self.H = H
         self.T = range(H)
@@ -295,18 +295,18 @@ class Optimize:
                     free.append(j)
             self.J = free
 
-        # pseudo_boolean: pure Bool/PB model on Z3's QF_FD (SAT-based) solver, see _build_pb
-        self.pseudo_boolean = pseudo_boolean
-        if pseudo_boolean:
+        # qffd: pure Bool/PB model on Z3's QF_FD (SAT-based) solver, see _build_qffd
+        self.qffd = qffd
+        if qffd:
             if self.start_encoding is not StartEncoding.BOOL_ONE_HOT:
-                raise ValueError("pseudo_boolean=True needs one-hot starts (StartEncoding.BOOL_ONE_HOT): "
+                raise ValueError("qffd=True needs one-hot starts (StartEncoding.BOOL_ONE_HOT): "
                                  "QF_FD bit-blasts integer starts, which is far slower")
             if self.objective not in (Objective.PEAK_BISECTION, Objective.ENERGY_BISECTION,
                                       Objective.WEIGHTED_BISECTION, Objective.SAT):
-                raise ValueError("pseudo_boolean=True supports Objective.PEAK_BISECTION, ENERGY_BISECTION, "
+                raise ValueError("qffd=True supports Objective.PEAK_BISECTION, ENERGY_BISECTION, "
                                  "WEIGHTED_BISECTION and SAT only")
             if self.objective is Objective.PEAK_BISECTION and self.peak_metric is not PeakMetric.UTILIZATION:
-                raise ValueError("pseudo_boolean=True with PEAK_BISECTION needs "
+                raise ValueError("qffd=True with PEAK_BISECTION needs "
                                  "peak_metric=PeakMetric.UTILIZATION (no power curve in the model)")
 
         self.opt = None
@@ -445,8 +445,8 @@ class Optimize:
         if peak_metric is not None:
             self.peak_metric = PeakMetric(peak_metric)
         self._reset_vars()
-        if self.pseudo_boolean:
-            return self._build_pb()
+        if self.qffd:
+            return self._build_qffd()
 
         # SAT and the bisection searches only ask yes/no questions, so they use a plain
         # z3.Solver; z3.Optimize is only needed when there is something to minimize (OMT).
@@ -529,35 +529,35 @@ class Optimize:
         self.opt = opt
         return self
 # ---- functions converting to QF FD ---------------------------------------------------
-    def _build_pb(self):
+    def _build_qffd(self):
         """Pure pseudo-Boolean model on QF_FD: one-hot x_js, integer weights, u_t <= 1 (and the cap)."""
         opt = z3.SolverFor("QF_FD")
         if self.timeout_ms is not None:
             opt.set(timeout=self.timeout_ms)
         self.each_job_starts_exactly_once(opt)
-        # hour t's load as (x_js, weight) pairs, weight = floor(U * PB_SCALE)
-        self._pb_terms = {t: [] for t in self.T}
+        # hour t's load as (x_js, weight) pairs, weight = floor(U * QFFD_SCALE)
+        self._qffd_terms = {t: [] for t in self.T}
         for j in self.J:
             for s, x in self.x[j.id].items():
                 for tau, v in enumerate(j.U):
-                    w = math.floor(Fraction(v) * PB_SCALE)
+                    w = math.floor(Fraction(v) * QFFD_SCALE)
                     if w > 0:
-                        self._pb_terms[s + tau].append((x, w))
-        self._pb_bg = [math.floor(Fraction(v) * PB_SCALE) for v in self.background]
-        opt.add(*self._pb_caps(Fraction(1)))  # u_t <= 1   (14)
+                        self._qffd_terms[s + tau].append((x, w))
+        self._qffd_bg = [math.floor(Fraction(v) * QFFD_SCALE) for v in self.background]
+        opt.add(*self._qffd_caps(Fraction(1)))  # u_t <= 1   (14)
         if self.a is not None:
             cap_u = u_star(self.a, self.u_star_curve)
             if cap_u is not None:
-                opt.add(*self._pb_caps(cap_u))  # u_t <= u*, i.e. P_t <= a
+                opt.add(*self._qffd_caps(cap_u))  # u_t <= u*, i.e. P_t <= a
         self.opt = opt
         if self.objective in (Objective.ENERGY_BISECTION, Objective.WEIGHTED_BISECTION):
-            self._build_pb_energy()
+            self._build_qffd_energy()
         if self.objective is Objective.WEIGHTED_BISECTION:
-            self._build_pb_peak_term()
+            self._build_qffd_peak_term()
         return self
 
-    def _build_pb_energy(self):
-        """Energy as PB constraints, for "E <= C" checks (see _pb_energy_caps).
+    def _build_qffd_energy(self):
+        """Energy as PB constraints, for "E <= C" checks (see _qffd_energy_caps).
 
         P is concave piecewise linear, so P(u) = m_1 u - sum_k D_k (u - b_k)^+ with
         D_k = m_k - m_{k+1} > 0 and b_k = k / K. Summed over hours, with total work W fixed:
@@ -568,7 +568,7 @@ class Optimize:
         pushes credits up, so no exact equality or segment ordering is needed. Load weights
         are rounded UP here and the target DOWN, so the check is a relaxation (unsat = proof).
         """
-        S = PB_ENERGY_SCALE
+        S = QFFD_ENERGY_SCALE
         opt = self.opt
         up = {t: [] for t in self.T}  # hour t's load, weights ceil(U * S)
         for j in self.J:
@@ -579,8 +579,8 @@ class Optimize:
                         up[s + tau].append((x, w))
         bg = [Fraction(v) for v in self.background]
         D = {k: int((_m[k] - _m[k + 1]) * 10 ** 4) for k in range(1, K)}  # slopes have 4 decimals
-        self._pb_credit = []  # (literal, weight) terms of sum_k D_k sum_t v_tk
-        self._pb_credit_const = 0  # credit that is the same in every schedule
+        self._qffd_credit = []  # (literal, weight) terms of sum_k D_k sum_t v_tk
+        self._qffd_credit_const = 0  # credit that is the same in every schedule
         for t in self.T:
             bgc = math.ceil(bg[t] * S)
             u_max = min(bgc + sum(w for _, w in up[t]), S + len(up[t]))  # loose cap on u_t * S
@@ -590,11 +590,11 @@ class Optimize:
                 if vmax <= 0:
                     continue  # hour t can never reach b_k
                 if not up[t]:  # no movable job can run in hour t: credit is a constant
-                    self._pb_credit_const += D[k] * (bgc - bkS)
+                    self._qffd_credit_const += D[k] * (bgc - bkS)
                     continue
                 if bgc >= bkS:  # fixed load alone passes b_k: credit = (bg - b_k) + load, linear
-                    self._pb_credit_const += D[k] * (bgc - bkS)
-                    self._pb_credit += [(x, D[k] * w) for x, w in up[t]]
+                    self._qffd_credit_const += D[k] * (bgc - bkS)
+                    self._qffd_credit += [(x, D[k] * w) for x, w in up[t]]
                     continue
                 # QF-FD doesn't actually have integer values so have to encode in binary
                 bits = [(z3.Bool(f"v_{t}_{k}_{i}"), 2 ** i) for i in range(vmax.bit_length())]
@@ -602,10 +602,10 @@ class Optimize:
                 opt.add(z3.PbLe(bits + [(y, -vmax)], 0))  # v <= vmax * y
                 M = vmax + bkS  # y false: the next constraint is always satisfied
                 opt.add(z3.PbLe(bits + [(x, -w) for x, w in up[t]] + [(y, M)], bgc - bkS + M))  # y -> v <= u_t - b_k
-                self._pb_credit += [(b, D[k] * c) for b, c in bits]
-        self._pb_W = sum((Fraction(v) for j in self.J for v in j.U), Fraction(0)) + sum(bg)
+                self._qffd_credit += [(b, D[k] * c) for b, c in bits]
+        self._qffd_W = sum((Fraction(v) for j in self.J for v in j.U), Fraction(0)) + sum(bg)
 
-    def _build_pb_peak_term(self):
+    def _build_qffd_peak_term(self):
         """Peak term for WEIGHTED_BISECTION, on the same scale as the energy credits.
 
         An integer z (binary bits) with z >= u_t * S for every hour (weights rounded down) is
@@ -613,7 +613,7 @@ class Optimize:
         it is P(z) = m_1 z - sum_k D_k (z - b_k)^+, written with credit bits exactly like energy.
         The weighted check charges the peak term, so the solver keeps z as small as it can.
         """
-        S = PB_ENERGY_SCALE
+        S = QFFD_ENERGY_SCALE
         opt = self.opt
         down = {t: [] for t in self.T}  # floor weights: z may come out slightly low (relaxation)
         for j in self.J:
@@ -628,11 +628,11 @@ class Optimize:
             opt.add(z3.PbLe(down[t] + [(b, -c) for b, c in zbits], -bgf))
         # peak term (scaled by S * 1e4, like the credits): list of (literal, weight)
         if self.peak_metric is PeakMetric.UTILIZATION:
-            self._pb_peak = [(b, c * 10 ** 4) for b, c in zbits]
+            self._qffd_peak = [(b, c * 10 ** 4) for b, c in zbits]
         else:
             D = {k: int((_m[k] - _m[k + 1]) * 10 ** 4) for k in range(1, K)}
             m1 = int(_m[1] * 10 ** 4)
-            self._pb_peak = [(b, m1 * c) for b, c in zbits]
+            self._qffd_peak = [(b, m1 * c) for b, c in zbits]
             for k in range(1, K):
                 bkS = int(Fraction(k, K) * S)
                 vmax = S - bkS
@@ -641,9 +641,9 @@ class Optimize:
                 opt.add(z3.PbLe(bits + [(y, -vmax)], 0))  # v <= vmax * y
                 M = vmax + bkS
                 opt.add(z3.PbLe(bits + [(b, -c) for b, c in zbits] + [(y, M)], -bkS + M))  # y -> v <= z - b_k
-                self._pb_peak += [(b, -D[k] * c) for b, c in bits]
+                self._qffd_peak += [(b, -D[k] * c) for b, c in bits]
 
-    def _pb_weighted_caps(self, C):
+    def _qffd_weighted_caps(self, C):
         """PB constraint for "w_p * peak + w_e * E <= C", everything scaled by S * 1e4.
 
         With w_p = a/d, w_e = b/d:  a * peak + b * (m_1 W - credits) <= d * C, i.e.
@@ -653,25 +653,25 @@ class Optimize:
         wp, we = Fraction(str(self.w_p)), Fraction(str(self.w_e))
         d = wp.denominator * we.denominator // math.gcd(wp.denominator, we.denominator)
         a, b = int(wp * d), int(we * d)
-        unit = PB_ENERGY_SCALE * 10 ** 4
-        rhs = math.floor((d * Fraction(C) - b * _m[1] * self._pb_W) * unit) + b * self._pb_credit_const
-        terms = [(lit, a * w) for lit, w in self._pb_peak] + [(lit, -b * w) for lit, w in self._pb_credit]
+        unit = QFFD_ENERGY_SCALE * 10 ** 4
+        rhs = math.floor((d * Fraction(C) - b * _m[1] * self._qffd_W) * unit) + b * self._qffd_credit_const
+        terms = [(lit, a * w) for lit, w in self._qffd_peak] + [(lit, -b * w) for lit, w in self._qffd_credit]
         return [z3.PbLe(terms, rhs)]
 
-    def _pb_energy_caps(self, C):
+    def _qffd_energy_caps(self, C):
         """PB constraint for "E <= C": credits >= m_1 W - C (target rounded down)."""
-        rhs = math.floor((_m[1] * self._pb_W - Fraction(C)) * PB_ENERGY_SCALE * 10 ** 4) - self._pb_credit_const
-        return [z3.PbGe(self._pb_credit, rhs)] if rhs > 0 and self._pb_credit else (
+        rhs = math.floor((_m[1] * self._qffd_W - Fraction(C)) * QFFD_ENERGY_SCALE * 10 ** 4) - self._qffd_credit_const
+        return [z3.PbGe(self._qffd_credit, rhs)] if rhs > 0 and self._qffd_credit else (
             [] if rhs <= 0 else [z3.BoolVal(False)])
 
-    def _pb_caps(self, c):
+    def _qffd_caps(self, c):
         """PB constraints "u_t <= c" for every hour (weights rounded down, so never too strict)."""
-        k = math.floor(Fraction(c) * PB_SCALE)
+        k = math.floor(Fraction(c) * QFFD_SCALE)
         caps = []
         for t in self.T:
-            if self._pb_terms[t]:
-                caps.append(z3.PbLe(self._pb_terms[t], k - self._pb_bg[t]))
-            elif self._pb_bg[t] > k:
+            if self._qffd_terms[t]:
+                caps.append(z3.PbLe(self._qffd_terms[t], k - self._qffd_bg[t]))
+            elif self._qffd_bg[t] > k:
                 caps.append(z3.BoolVal(False))  # fixed load alone is already over the cap
         return caps
 
@@ -733,7 +733,7 @@ class Optimize:
         else:
             start = {jid: mdl.eval(s, model_completion=True).as_long() for jid, s in self.start.items()}
         start = {**self.fixed_start, **start}  # jobs taken out by simplify keep their fixed start
-        if self.pseudo_boolean:  # no u_t variables: compute the loads from the starts
+        if self.qffd:  # no u_t variables: compute the loads from the starts
             u = {t: float(v) for t, v in enumerate(self._exact_u(start))}
         else:
             u = {t: _to_float(mdl.eval(self.u[t])) for t in self.T}
@@ -752,7 +752,7 @@ class Optimize:
 
     def _peak_of(self, mdl):
         """Exact peak of a model's schedule: max_t P_t (POWER) or max_t u_t (UTILIZATION)."""
-        if self.pseudo_boolean:
+        if self.qffd:
             start = {jid: next(s for s, x in xs.items() if z3.is_true(mdl.eval(x, model_completion=True)))
                      for jid, xs in self.x.items()}
             u_max = max(self._exact_u(start), default=Fraction(0))
@@ -773,7 +773,7 @@ class Optimize:
         """
         if self.opt is None:
             self.build()
-        target = self._pb_caps if self.pseudo_boolean else self.peak
+        target = self._qffd_caps if self.qffd else self.peak
         return self._bisect(target, self._peak_of, self.peak_lower_bound, "peak", precision)
 
     def peak_lower_bound(self):
@@ -795,7 +795,7 @@ class Optimize:
         """
         if self.opt is None:
             self.build()
-        target = self._pb_energy_caps if self.pseudo_boolean else self.E
+        target = self._qffd_energy_caps if self.qffd else self.E
         return self._bisect(target, self._energy_of, self.energy_lower_bound, "energy", precision)
 
     def _bisect(self, target, value_of, lower_bound, name, precision=None):
@@ -870,7 +870,7 @@ class Optimize:
         w_p, w_e = Fraction(str(self.w_p)), Fraction(str(self.w_e))
         if self.opt is None:
             self.build()
-        target = self._pb_weighted_caps if self.pseudo_boolean else _Q(w_p) * self.peak + _Q(w_e) * self.E
+        target = self._qffd_weighted_caps if self.qffd else _Q(w_p) * self.peak + _Q(w_e) * self.E
         return self._bisect(target,
                             lambda mdl: w_p * self._peak_of(mdl) + w_e * self._energy_of(mdl),
                             lambda: w_p * self.peak_lower_bound() + w_e * self.energy_lower_bound(),
@@ -878,7 +878,7 @@ class Optimize:
 
     def _energy_of(self, mdl):
         """Exact energy of a model's schedule, sum_t P(u_t) on the encoded piecewise curve."""
-        if self.pseudo_boolean:
+        if self.qffd:
             start = {jid: next(s for s, x in xs.items() if z3.is_true(mdl.eval(x, model_completion=True)))
                      for jid, xs in self.x.items()}
             return sum((pwl_power_exact(v) for v in self._exact_u(start)), Fraction(0))
@@ -1077,7 +1077,7 @@ def main(argv=None):
 
     p = argparse.ArgumentParser(
         description="Schedule jobs with Z3 (QF_FD pseudo-Boolean encoding by default).")
-    p.add_argument("instance", nargs="?", help="instance JSON, e.g. job_subsets/level_05_n50.json")
+    p.add_argument("instance", help="instance JSON, e.g. job_subsets/level_05_n50.json")
     p.add_argument("--objective", choices=["peak", "energy", "weighted", "sat"], default="peak")
     p.add_argument("--batched", action="store_true", help="use the batched heuristic")
     p.add_argument("--batch-size", type=int,
@@ -1088,33 +1088,22 @@ def main(argv=None):
     p.add_argument("--w-p", type=float, default=0.5, help="peak weight for --objective weighted")
     p.add_argument("--w-e", type=float, default=0.5, help="energy weight for --objective weighted")
     p.add_argument("--cap", type=float, help="power cap a: P_t <= a in every hour")
-    p.add_argument("--cap-curve", choices=["piecewise", "exact"], default="piecewise",
-                   help="curve used to turn the power cap into a utilization cap")
     p.add_argument("--timeout-ms", type=int,
                    help="time limit per solver check (default: 15000 full, 2000 batched)")
     p.add_argument("--seed", type=int, help="Z3 random seed")
-    p.add_argument("--no-pb", action="store_true",
+    p.add_argument("--no-qffd", action="store_true",
                    help="real-arithmetic encoding instead of QF_FD (much slower)")
     p.add_argument("--no-simplify", action="store_true", help="do not pre-fix zero-slack jobs")
     p.add_argument("--out", help="write the result (schedule included) to this JSON file")
     p.add_argument("--quiet", action="store_true", help="hide solver progress messages")
-    p.add_argument("--demo", action="store_true", help="run the small built-in 4-job example")
     args = p.parse_args(argv)
-
-    if args.demo:
-        demo = [Job("a", A=0, U=[0.4, 0.4, 0.3]), Job("b", A=0, U=[0.3, 0.3]),
-                Job("c", A=1, U=[0.3, 0.2]), Job("d", A=2, U=[0.5])]
-        print(Optimize(demo, H=6, slack=3, objective=Objective.WEIGHTED, a=0.9).solve())
-        return 0
-    if args.instance is None:
-        p.error("an instance file is required (or use --demo)")
 
     if args.seed is not None:
         z3.set_param("sat.random_seed", args.seed)
         z3.set_param("smt.random_seed", args.seed)
 
-    pb = not args.no_pb
-    kw = {"pseudo_boolean": pb, "simplify": not args.no_simplify,
+    use_qffd = not args.no_qffd
+    kw = {"qffd": use_qffd, "simplify": not args.no_simplify,
           "timeout_ms": args.timeout_ms or (2000 if args.batched else 15000)}
     if args.objective == "peak":
         kw.update(objective=Objective.PEAK_BISECTION, peak_metric=PeakMetric.UTILIZATION)
@@ -1130,7 +1119,7 @@ def main(argv=None):
             args.batched and args.objective == "energy") else "bisection"
         kw["search"] = args.search or default_search
     if args.cap is not None:
-        kw.update(a=args.cap, u_star_curve=args.cap_curve)
+        kw.update(a=args.cap, u_star_curve="piecewise")  # cap on the model's own PWL power curve
 
     import contextlib
     import io

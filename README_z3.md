@@ -1,6 +1,6 @@
 # Z3 scheduler (`z3_optimize.py`)
 
-Schedules jobs over a 24-hour horizon with Z3. Each job has an arrival hour `A`, a latest start `L` and an hourly CPU profile `U`. The scheduler picks a start hour for every job so that each hour's load `u_t` stays at most 1.
+Schedules jobs over a 24-hour horizon with Z3. Each job has an arrival hour `A`, a latest start `L` and an hourly CPU profile `U`. The scheduler picks a start hour for every job so that each hour's load `u_t` stays below 1.
 
 It can:
 - minimize **peak power**, **energy**, or a **weighted sum** of the two;

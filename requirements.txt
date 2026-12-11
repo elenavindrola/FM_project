@@ -5,5 +5,5 @@ python-dateutil==4.0.0
 setuptools==84.2.1
 tzdata==2026.6
 z3-solver==5.5.0.0
-cvc5==1.5.0
+cvc5==1.2.0
 gurobipy==14.0.0

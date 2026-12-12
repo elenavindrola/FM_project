@@ -432,16 +432,81 @@ def average_times(instance, w_p, w_e, w_t, power_encoding, lexicographic, time_l
         total_energy = energy_sum / solved_trials
     return encode_time, solve_time, total_time, peak_power, total_energy
 
-# compare.sh: python optisolver.py INSTANCE [sat | W_T] [balanced | peak] [TIME_LIMIT]
-# Prints RESULT,ok (proven optimal, or any schedule for sat), 
+# ---- optimathsat experiments: python3 optisolver.py tiebreak|encoding|bounded ----
+# Writes one CSV row per solve to stdout. tiebreak and encoding have no time limit
+# bounded stops each solve after 60 seconds and keeps the best schedule found so far.
+OBJECTIVE_NAMES = {"balanced": "balanced", "peak": "peak power", "energy": "total energy"}
+
+def write_row(writer, experiment, objective, power_encoding, tie_break, instance, result):
+    total_time = result["encode_time"] + result["solve_time"]
+    if not result["sat"]:  # bounded: 60 s ran out before any schedule was found
+        values = ["timeout", f"{total_time:.3f}", "", "", ""]
+    else:
+        w_p, w_e = OBJECTIVE_WEIGHTS[OBJECTIVE_NAMES[objective]]
+        peak, energy = max(result["p"]), sum(result["p"])
+        values = ["ok" if result["optimal"] else "best", f"{total_time:.3f}", w_p * peak + w_e * energy, peak, energy]
+    writer.writerow([experiment, objective, power_encoding, tie_break, len(instance["jobs"]), *values])
+    sys.stdout.flush()
+
+def experiment_tiebreak(writer):
+    """10 jobs, balanced: lexicographic vs weighted (w_t = 0.001) tie-break, every encoding"""
+    instance = collect_jobs.load_instance(SUBSET_DIR / "level_01_n10.json")
+    w_p, w_e = OBJECTIVE_WEIGHTS["balanced"]
+    for power_encoding in POWER_ENCODINGS:
+        result = solve(instance, w_p, w_e, 0, power_encoding, True, None)
+        write_row(writer, "tiebreak", "balanced", power_encoding, "lex", instance, result)
+        result = solve(instance, w_p, w_e, 0.001, power_encoding, False, None)
+        write_row(writer, "tiebreak", "balanced", power_encoding, "0.001", instance, result)
+
+def experiment_encoding(writer):
+    """10 jobs: every objective x every encoding, lexicographic tie-break"""
+    instance = collect_jobs.load_instance(SUBSET_DIR / "level_01_n10.json")
+    for objective in OBJECTIVE_NAMES:
+        w_p, w_e = OBJECTIVE_WEIGHTS[OBJECTIVE_NAMES[objective]]
+        for power_encoding in POWER_ENCODINGS:
+            result = solve(instance, w_p, w_e, 0, power_encoding, True, None)
+            write_row(writer, "encoding", objective, power_encoding, "lex", instance, result)
+
+def experiment_bounded(writer):
+    """10-40 jobs: every objective x every encoding, lexicographic tie-break, best schedule found"""
+    for instance_path in sorted(SUBSET_DIR.glob("level_0[1-4]_*.json")):
+        instance = collect_jobs.load_instance(instance_path)
+        for objective in OBJECTIVE_NAMES:
+            w_p, w_e = OBJECTIVE_WEIGHTS[OBJECTIVE_NAMES[objective]]
+            for power_encoding in POWER_ENCODINGS:
+                result = solve(instance, w_p, w_e, 0, power_encoding, True, 60)
+                write_row(writer, "bounded", objective, power_encoding, "lex", instance, result)
+
+EXPERIMENTS = {"tiebreak": experiment_tiebreak, "encoding": experiment_encoding, "bounded": experiment_bounded}
+
+if len(sys.argv) > 1 and sys.argv[1] in EXPERIMENTS:
+    writer = csv.writer(sys.stdout)
+    writer.writerow(["experiment", "objective", "encoding", "tie_break", "njobs", "status", "total_time_s",
+                     "objective_value", "peak_power", "total_energy"])
+    EXPERIMENTS[sys.argv[1]](writer)
+    sys.exit(0)
+
+# Otherwise this is for the cross-solver comparison:
+#  python3 optisolver.py INSTANCE [sat | lex | W_T] [balanced | peak | energy] [ENCODING] [TIME_LIMIT]
+# sat: no objective; lex: lexicographic tie-break; W_T: weighted tie-break w_t * (sum of starts).
+# ENCODING: ite, piecewise, min_linear or segment_boolean (default).
+# Without TIME_LIMIT there is no limit inside: the shell's timeout stops the process.
+# Prints RESULT,ok (proven optimal, or any schedule for sat),
 # RESULT,best (TIME_LIMIT ran out first: best schedule found) or RESULT,error
 if len(sys.argv) > 1:
     instance = collect_jobs.load_instance(sys.argv[1])
+
     mode = sys.argv[2] if len(sys.argv) > 2 else "0.0001"
-    w_p, w_e = OBJECTIVE_WEIGHTS["peak power" if len(sys.argv) > 3 and sys.argv[3] == "peak" else "balanced"]
-    time_limit = float(sys.argv[4]) if len(sys.argv) > 4 else None
-    result = solve(instance, w_p, w_e, 0 if mode == "sat" else float(mode), "segment_boolean", False,
-                   time_limit, sat_only=mode == "sat")
+    w_t = 0 if mode in ("sat", "lex") else float(mode)
+
+    objective = {"peak": "peak power", "energy": "total energy"}.get(sys.argv[3] if len(sys.argv) > 3 else "", "balanced")
+    w_p, w_e = OBJECTIVE_WEIGHTS[objective]
+
+    power_encoding = sys.argv[4] if len(sys.argv) > 4 else "segment_boolean"
+    time_limit = float(sys.argv[5]) if len(sys.argv) > 5 else None
+
+    
+    result = solve(instance, w_p, w_e, w_t, power_encoding, mode == "lex", time_limit, sat_only=mode == "sat")
     if not result["sat"]:
         print("RESULT,error")
     else:
@@ -449,41 +514,3 @@ if len(sys.argv) > 1:
         status = "ok" if result["optimal"] else "best"
         print(f"RESULT,{status},{result['encode_time'] + result['solve_time']:.4f},{w_p * peak + w_e * energy:.6f},{peak:.6f},{energy:.6f}")
     sys.exit(0)
-
-instance_paths = SUBSET_DIR.glob("*.json")
-instance_paths = sorted(instance_paths)
-with open("encoding.csv", "w", newline="") as encoding_file, open("tiebreak.csv", "w", newline="") as tie_break_file:
-    encoding_writer = csv.writer(encoding_file)
-    encoding_writer.writerow(["njobs", "objective", "encoding", "encode_time", "solve_time", "total_time", "peak_power", "total_energy"])
-
-    tie_break_writer = csv.writer(tie_break_file)
-    tie_break_writer.writerow(["njobs", "tie_break", "encoding", "encode_time", "solve_time", "total_time", "peak_power", "total_energy"])
-
-    for instance_path in instance_paths:
-        instance = collect_jobs.load_instance(instance_path)
-        njobs = len(instance["jobs"])
-        time_limit = 600
-
-        # # Experiment 1: balanced objective only, lexicographic tie-break against w_t = 0.001, no time limit
-        w_p, w_e = OBJECTIVE_WEIGHTS["balanced"]
-        print(f"Experiment 1: Lexicographic v. Tiebreak")
-        for power_encoding in POWER_ENCODINGS:
-            encode_time, solve_time, total_time, peak_power, total_energy = average_times(instance, w_p, w_e, 0, power_encoding, True, time_limit)
-            tie_break_writer.writerow([njobs, "lexicographic", power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])
-            tie_break_file.flush()
-
-            encode_time, solve_time, total_time, peak_power, total_energy = average_times(instance, w_p, w_e, 0.001, power_encoding, False, time_limit)
-            tie_break_writer.writerow([njobs, "w_t=0.001", power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])
-            tie_break_file.flush()
-
-        # Experiment 2: every objective and encoding, lexicographic tie-break. Long time limit
-        print(f"Experiment 2: Unbounded optimization")
-        for objective in OBJECTIVE_WEIGHTS:
-            w_p, w_e = OBJECTIVE_WEIGHTS[objective]
-            for power_encoding in POWER_ENCODINGS:
-                encode_time, solve_time, total_time, peak_power, total_energy = average_times(instance, w_p, w_e, 0, power_encoding, True, time_limit)
-                encoding_writer.writerow([njobs, objective, power_encoding, encode_time, solve_time, total_time, peak_power, total_energy])
-                encoding_file.flush()
-
-
-        

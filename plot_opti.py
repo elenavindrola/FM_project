@@ -2,7 +2,7 @@
 
     venv/bin/python plot_opti.py [RESULTS_DIR] [OUT_DIR]
 
-Defaults: opti_results/ (every <experiment>_run<r>.csv from optisolver.py) -> opti_results/plots/;
+Defaults: results/opti_results/ (every <experiment>_run<r>.csv from optisolver.py) -> results/opti_results/plots/;
 TIMEOUT=60 (env), optisolver.py's TIME_LIMIT
   opti_tiebreak.pdf      bar chart, 10 jobs: total time per encoding, lexicographic vs w_t tie-break
   opti_encoding.pdf      bar chart, 10 jobs: total time per objective, one bar per encoding
@@ -21,7 +21,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-RESULTS = Path(sys.argv[1] if len(sys.argv) > 1 else "opti_results")
+RESULTS = Path(sys.argv[1] if len(sys.argv) > 1 else "results/opti_results")
 OUT = Path(sys.argv[2] if len(sys.argv) > 2 else RESULTS / "plots")
 TIMEOUT = int(os.environ.get("TIMEOUT", 60))
 

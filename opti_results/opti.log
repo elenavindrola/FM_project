@@ -1,0 +1,64 @@
+2026-12-11 18:31:01 tiebreak ite lex (core 2): done
+2026-12-11 18:31:01 tiebreak ite lex (core 0): done
+2026-12-11 18:31:01 tiebreak ite lex (core 1): done
+2026-12-11 18:31:16 tiebreak ite 0.001 (core 0): done
+2026-12-11 18:31:16 tiebreak ite 0.001 (core 2): done
+2026-12-11 18:31:17 tiebreak ite 0.001 (core 1): done
+2026-12-11 18:31:34 tiebreak piecewise lex (core 0): done
+2026-12-11 18:31:34 tiebreak piecewise lex (core 2): done
+2026-12-11 18:31:35 tiebreak piecewise lex (core 1): done
+2026-12-11 18:31:53 tiebreak piecewise 0.001 (core 0): done
+2026-12-11 18:31:53 tiebreak piecewise 0.001 (core 2): done
+2026-12-11 18:31:53 tiebreak piecewise 0.001 (core 1): done
+2026-12-11 18:32:40 tiebreak min_linear lex (core 0): done
+2026-12-11 18:32:40 tiebreak min_linear lex (core 2): done
+2026-12-11 18:32:41 tiebreak min_linear lex (core 1): done
+2026-12-11 18:33:00 tiebreak min_linear 0.001 (core 2): done
+2026-12-11 18:33:00 tiebreak min_linear 0.001 (core 0): done
+2026-12-11 18:33:01 tiebreak min_linear 0.001 (core 1): done
+2026-12-11 18:34:00 tiebreak segment_boolean lex (core 2): timeout/exit 124
+2026-12-11 18:34:00 tiebreak segment_boolean lex (core 0): timeout/exit 124
+2026-12-11 18:34:01 tiebreak segment_boolean lex (core 1): timeout/exit 124
+2026-12-11 18:35:00 tiebreak segment_boolean 0.001 (core 2): timeout/exit 124
+2026-12-11 18:35:00 tiebreak segment_boolean 0.001 (core 0): timeout/exit 124
+2026-12-11 18:35:01 tiebreak segment_boolean 0.001 (core 1): timeout/exit 124
+2026-12-11 18:35:47 encoding ite balanced (core 2): done
+2026-12-11 18:35:47 encoding ite balanced (core 1): done
+2026-12-11 18:35:48 encoding ite balanced (core 0): done
+2026-12-11 18:36:05 encoding piecewise balanced (core 2): done
+2026-12-11 18:36:05 encoding piecewise balanced (core 1): done
+2026-12-11 18:36:06 encoding piecewise balanced (core 0): done
+2026-12-11 18:36:52 encoding min_linear balanced (core 2): done
+2026-12-11 18:36:53 encoding min_linear balanced (core 1): done
+2026-12-11 18:36:53 encoding min_linear balanced (core 0): done
+2026-12-11 18:37:52 encoding segment_boolean balanced (core 2): timeout/exit 124
+2026-12-11 18:37:53 encoding segment_boolean balanced (core 1): timeout/exit 124
+2026-12-11 18:37:53 encoding segment_boolean balanced (core 0): timeout/exit 124
+2026-12-11 18:37:58 encoding ite peak (core 2): done
+2026-12-11 18:37:59 encoding ite peak (core 1): done
+2026-12-11 18:37:59 encoding ite peak (core 0): done
+2026-12-11 18:38:01 encoding piecewise peak (core 2): done
+2026-12-11 18:38:02 encoding piecewise peak (core 1): done
+2026-12-11 18:38:02 encoding piecewise peak (core 0): done
+2026-12-11 18:38:03 encoding min_linear peak (core 2): done
+2026-12-11 18:38:03 encoding min_linear peak (core 1): done
+2026-12-11 18:38:04 encoding min_linear peak (core 0): done
+2026-12-11 18:38:09 encoding segment_boolean peak (core 2): done
+2026-12-11 18:38:10 encoding segment_boolean peak (core 1): done
+2026-12-11 18:38:10 encoding segment_boolean peak (core 0): done
+2026-12-11 18:38:53 encoding ite energy (core 2): done
+2026-12-11 18:38:53 encoding ite energy (core 1): done
+2026-12-11 18:38:53 encoding ite energy (core 0): done
+2026-12-11 18:39:25 encoding piecewise energy (core 2): done
+2026-12-11 18:39:25 encoding piecewise energy (core 1): done
+2026-12-11 18:39:26 encoding piecewise energy (core 0): done
+2026-12-11 18:40:23 encoding min_linear energy (core 2): done
+2026-12-11 18:40:24 encoding min_linear energy (core 1): done
+2026-12-11 18:40:24 encoding min_linear energy (core 0): done
+2026-12-11 18:41:23 encoding segment_boolean energy (core 2): timeout/exit 124
+2026-12-11 18:41:24 encoding segment_boolean energy (core 1): timeout/exit 124
+2026-12-11 18:41:24 encoding segment_boolean energy (core 0): timeout/exit 124
+2026-12-11 19:47:57 bounded run 3 done
+2026-12-11 19:47:58 bounded run 1 done
+2026-12-11 19:48:00 bounded run 2 done
+OPTI_EXPERIMENTS.SH FINISHED: ALL RUNS DONE. Results: opti_results/

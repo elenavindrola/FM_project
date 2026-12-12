@@ -1,0 +1,9 @@
+experiment,objective,encoding,tie_break,njobs,status,total_time_s,objective_value,peak_power,total_energy
+tiebreak,balanced,ite,lex,10,ok,53.431,0.511902902358426,0.32742886032032964,0.6963769443965223
+tiebreak,balanced,ite,0.001,10,ok,15.325,0.511902902358426,0.32742886032032964,0.6963769443965223
+tiebreak,balanced,piecewise,lex,10,ok,17.479,0.511902902358426,0.32742886032032964,0.6963769443965223
+tiebreak,balanced,piecewise,0.001,10,ok,17.884,0.511902902358426,0.32742886032032964,0.6963769443965223
+tiebreak,balanced,min_linear,lex,10,ok,46.963,0.511902902358426,0.32742886032032964,0.6963769443965223
+tiebreak,balanced,min_linear,0.001,10,ok,19.782,0.511902902358426,0.32742886032032964,0.6963769443965223
+tiebreak,balanced,segment_boolean,lex,10,timeout,60,,,
+tiebreak,balanced,segment_boolean,0.001,10,timeout,60,,,

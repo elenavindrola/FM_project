@@ -2,7 +2,10 @@
 
     venv/bin/python plot_opti.py [RESULTS_DIR] [OUT_DIR]
 
-Defaults: results/opti_results/ (every <experiment>_run<r>.csv from optisolver.py) -> results/opti_results/plots/;
+Defaults: results/opti_results/linear/ (every <experiment>_run<r>.csv from optisolver.py) -> <that dir>/plots/.
+A directory with encoding.csv and tiebreak.csv instead (the older optisolver.py experiment block, e.g.
+results/opti_results/binary/: averages over its trials, every solve finished) gives the two bar charts.
+Default
 TIMEOUT=60 (env), optisolver.py's TIME_LIMIT
   opti_tiebreak.pdf      bar chart, 10 jobs: total time per encoding, lexicographic vs w_t tie-break
   opti_encoding.pdf      bar chart, 10 jobs: total time per objective, one bar per encoding
@@ -21,7 +24,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import pandas as pd
 
-RESULTS = Path(sys.argv[1] if len(sys.argv) > 1 else "results/opti_results")
+RESULTS = Path(sys.argv[1] if len(sys.argv) > 1 else "results/opti_results/linear")
 OUT = Path(sys.argv[2] if len(sys.argv) > 2 else RESULTS / "plots")
 TIMEOUT = int(os.environ.get("TIMEOUT", 60))
 
@@ -50,8 +53,8 @@ plt.rcParams.update({
 })
 
 
-def grouped_bars(df, x_col, xs, x_labels, bar_col, bars, bar_labels, colors, out):
-    """One group of bars per x value, one bar per `bars` value: total time (timeouts count as TIMEOUT)."""
+def grouped_bars(df, x_col, xs, x_labels, bar_col, bars, bar_labels, colors, timeout, out):
+    """One group of bars per x value, one bar per `bars` value: total time (timeouts count as `timeout` s)."""
     fig, ax = plt.subplots(figsize=WIDE)
     n = len(bars)
     width = 0.8 / n
@@ -70,10 +73,13 @@ def grouped_bars(df, x_col, xs, x_labels, bar_col, bars, bar_labels, colors, out
             ax.annotate(text, (bar.get_x() + bar.get_width() / 2, h),
                         xytext=(0, 2), textcoords="offset points", ha="center", va="bottom",
                         fontsize=6, color=TEXT)
-    ax.axhline(TIMEOUT, color=TEXT2, lw=0.8, ls="--", label=f"timeout ({TIMEOUT} s)")
+    if (df["status"] == "timeout").any():  # the limit only matters if some solve hit it
+        ax.axhline(timeout, color=TEXT2, lw=0.8, ls="--", label=f"timeout ({timeout} s)")
+        ax.set_ylim(0, timeout * 1.3)
+    else:
+        ax.set_ylim(0, df.groupby([x_col, bar_col])["total_time_s"].mean().max() * 1.15)
     ax.set_xticks(range(len(xs)), [x_labels.get(x, x) for x in xs])
     ax.set_ylabel("total time (s)")
-    ax.set_ylim(0, TIMEOUT * 1.3)
     ax.grid(axis="x", visible=False)
     ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.12), ncol=n + 1, handlelength=1.5, columnspacing=1)
     fig.savefig(out)
@@ -114,11 +120,26 @@ def bounded_lines(df, objective, column, ylabel, out, reference):
     plt.close(fig)
 
 
+def load_trial_averages(results):
+    """encoding.csv and tiebreak.csv of the older experiment block, in the per-run format."""
+    tiebreak = pd.read_csv(results / "tiebreak.csv").assign(
+        experiment="tiebreak", objective="balanced",
+        tie_break=lambda d: d["tie_break"].map({"lexicographic": "lex", "w_t=0.001": "0.001"}))
+    encoding = pd.read_csv(results / "encoding.csv").assign(
+        experiment="encoding", tie_break="lex",
+        objective=lambda d: d["objective"].map({"peak power": "peak", "total energy": "energy", "balanced": "balanced"}))
+    return pd.concat([tiebreak, encoding], ignore_index=True).assign(
+        status="ok", total_time_s=lambda d: d["total_time"], objective_value=float("nan"))
+
+
 def main():
-    paths = sorted(RESULTS.glob("*_run*.csv"))
-    if not paths:
-        sys.exit(f"no <experiment>_run<r>.csv files in {RESULTS}")
-    df = pd.concat([pd.read_csv(p, dtype={"tie_break": str}) for p in paths], ignore_index=True)
+    if (RESULTS / "encoding.csv").exists():
+        df = load_trial_averages(RESULTS)
+    else:
+        paths = sorted(RESULTS.glob("*_run*.csv"))
+        if not paths:
+            sys.exit(f"no <experiment>_run<r>.csv files in {RESULTS}")
+        df = pd.concat([pd.read_csv(p, dtype={"tie_break": str}) for p in paths], ignore_index=True)
     for col in ("total_time_s", "objective_value", "peak_power", "total_energy"):
         df[col] = pd.to_numeric(df[col], errors="coerce")
     df = df[df["njobs"] != 60]  # infeasible under the power cap
@@ -128,13 +149,13 @@ def main():
     d = df[df["experiment"] == "tiebreak"]
     if len(d):
         grouped_bars(d, "encoding", ENCODINGS, {}, "tie_break", ["lex", "0.001"], TIE_LABELS, COLORS,
-                     OUT / "opti_tiebreak.pdf")
+                     TIMEOUT, OUT / "opti_tiebreak.pdf")
         written.append("opti_tiebreak.pdf")
 
     d = df[df["experiment"] == "encoding"]
     if len(d):
         grouped_bars(d, "objective", OBJECTIVES, OBJECTIVE_TITLES, "encoding", ENCODINGS, {},
-                     [ENCODING_COLOR[e] for e in ENCODINGS], OUT / "opti_encoding.pdf")
+                     [ENCODING_COLOR[e] for e in ENCODINGS], TIMEOUT, OUT / "opti_encoding.pdf")
         written.append("opti_encoding.pdf")
 
     d = df[df["experiment"] == "bounded"]

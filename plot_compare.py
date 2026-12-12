@@ -1,6 +1,6 @@
 """Plots of the combined compare.sh results (PDFs), all in results/compare/:
 
-    venv/bin/python plot_compare.py      (after ./combine_results.sh)
+    venv/bin/python plot_compare.py      (after ./compare.sh)
 
 Reads results/compare/all.csv and writes:
   balanced/total_time.pdf   60 s runs: average total time vs njobs, timeouts as x

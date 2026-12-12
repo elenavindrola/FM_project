@@ -432,8 +432,11 @@ def average_times(instance, w_p, w_e, w_t, power_encoding, lexicographic, time_l
         total_energy = energy_sum / solved_trials
     return encode_time, solve_time, total_time, peak_power, total_energy
 
-# ---- optimathsat experiments: python3 optisolver.py tiebreak|encoding|bounded ----
-# Writes one CSV row per solve to stdout. tiebreak and encoding have no time limit
+# ---- optimathsat experiments ----
+#   python3 optisolver.py tiebreak ENCODING [lex | W_T]
+#   python3 optisolver.py encoding ENCODING [balanced | peak | energy]
+#   python3 optisolver.py bounded                            every objective x encoding
+# Writes a CSV header and one row per solve to stdout. tiebreak and encoding have no time limit
 # bounded stops each solve after 60 seconds and keeps the best schedule found so far.
 OBJECTIVE_NAMES = {"balanced": "balanced", "peak": "peak power", "energy": "total energy"}
 
@@ -448,28 +451,24 @@ def write_row(writer, experiment, objective, power_encoding, tie_break, instance
     writer.writerow([experiment, objective, power_encoding, tie_break, len(instance["jobs"]), *values])
     sys.stdout.flush()
 
-def experiment_tiebreak(writer):
-    """10 jobs, balanced: lexicographic vs weighted (w_t = 0.001) tie-break, every encoding"""
+def experiment_tiebreak(writer, power_encoding, tie_break):
+    """10 jobs, balanced, lexicographic ("lex") or weighted (w_t = tie_break) tie-break"""
     instance = collect_jobs.load_instance(SUBSET_DIR / "level_01_n10.json")
     w_p, w_e = OBJECTIVE_WEIGHTS["balanced"]
-    for power_encoding in POWER_ENCODINGS:
-        result = solve(instance, w_p, w_e, 0, power_encoding, True, None)
-        write_row(writer, "tiebreak", "balanced", power_encoding, "lex", instance, result)
-        result = solve(instance, w_p, w_e, 0.001, power_encoding, False, None)
-        write_row(writer, "tiebreak", "balanced", power_encoding, "0.001", instance, result)
+    lexicographic = tie_break == "lex"
+    result = solve(instance, w_p, w_e, 0 if lexicographic else float(tie_break), power_encoding, lexicographic, None)
+    write_row(writer, "tiebreak", "balanced", power_encoding, tie_break, instance, result)
 
-def experiment_encoding(writer):
-    """10 jobs: every objective x every encoding, lexicographic tie-break"""
+def experiment_encoding(writer, power_encoding, objective):
+    """10 jobs, one objective and encoding, lexicographic tie-break"""
     instance = collect_jobs.load_instance(SUBSET_DIR / "level_01_n10.json")
-    for objective in OBJECTIVE_NAMES:
-        w_p, w_e = OBJECTIVE_WEIGHTS[OBJECTIVE_NAMES[objective]]
-        for power_encoding in POWER_ENCODINGS:
-            result = solve(instance, w_p, w_e, 0, power_encoding, True, None)
-            write_row(writer, "encoding", objective, power_encoding, "lex", instance, result)
+    w_p, w_e = OBJECTIVE_WEIGHTS[OBJECTIVE_NAMES[objective]]
+    result = solve(instance, w_p, w_e, 0, power_encoding, True, None)
+    write_row(writer, "encoding", objective, power_encoding, "lex", instance, result)
 
 def experiment_bounded(writer):
-    """10-40 jobs: every objective x every encoding, lexicographic tie-break, best schedule found"""
-    for instance_path in sorted(SUBSET_DIR.glob("level_0[1-4]_*.json")):
+    """Every objective x every encoding, lexicographic tie-break, best schedule found"""
+    for instance_path in sorted(SUBSET_DIR.glob("*.json")):
         instance = collect_jobs.load_instance(instance_path)
         for objective in OBJECTIVE_NAMES:
             w_p, w_e = OBJECTIVE_WEIGHTS[OBJECTIVE_NAMES[objective]]
@@ -483,7 +482,7 @@ if len(sys.argv) > 1 and sys.argv[1] in EXPERIMENTS:
     writer = csv.writer(sys.stdout)
     writer.writerow(["experiment", "objective", "encoding", "tie_break", "njobs", "status", "total_time_s",
                      "objective_value", "peak_power", "total_energy"])
-    EXPERIMENTS[sys.argv[1]](writer)
+    EXPERIMENTS[sys.argv[1]](writer, *sys.argv[2:])
     sys.exit(0)
 
 # Otherwise this is for the cross-solver comparison:
